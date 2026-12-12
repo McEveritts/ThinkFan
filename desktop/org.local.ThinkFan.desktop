@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ThinkFan
+GenericName=Fan Speed & Power Limit Control
+Comment=ThinkPad fan speed, CPU power limit, and live thermal telemetry cockpit
+Exec=/usr/local/bin/thinkfan-app --show
+Icon=thinkfan
+Terminal=false
+Categories=System;Settings;HardwareSettings;Monitor;
+Keywords=fan;power;thermal;thinkpad;rapl;wattage;temperature;throttled;
+StartupNotify=true
+StartupWMClass=org.local.ThinkFan

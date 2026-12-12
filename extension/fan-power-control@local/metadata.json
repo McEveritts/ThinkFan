@@ -1,0 +1,14 @@
+{
+    "uuid": "fan-power-control@local",
+    "name": "Fan & Power Control",
+    "description": "Top-bar fan speed and CPU power limit control with preset modes and manual sliders.",
+    "shell-version": [
+        "46",
+        "47",
+        "48",
+        "49",
+        "50"
+    ],
+    "settings-schema": "org.gnome.shell.extensions.fan-power-control",
+    "version": 1
+}

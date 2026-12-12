@@ -1,0 +1,19 @@
+// Allow active local admin users to run routine fan/power adjustments via
+// fan-power-ctl without interrupting slider drags. Module configuration
+// (enable-thinkpad-fan) still requires admin authentication (auth_admin_keep),
+// and sample-power is blocked under pkexec by the helper itself.
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.local.fanpowerctl.control") {
+        return;
+    }
+    if (!subject.local || !subject.active) {
+        return;
+    }
+    if (!subject.isInGroup("sudo") && !subject.isInGroup("wheel")) {
+        return;
+    }
+    var cmd = action.lookup("command_line") || "";
+    if (/^\/usr\/local\/libexec\/fan-power-ctl (set-fan (preset (quiet|auto|max)|manual [0-9]{1,3}|auto)|set-power (preset (saver|balanced|boost)|manual [0-9]{1,3})|ping-watchdog)$/.test(cmd)) {
+        return polkit.Result.YES;
+    }
+});

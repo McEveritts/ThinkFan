@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.tmp
+.DS_Store
+extension/fan-power-control@local/schemas/gschemas.compiled
+extension/fan-power-control@local/helper/
+extension/fan-power-control@local/install-source.txt

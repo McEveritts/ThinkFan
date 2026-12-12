@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#313743"/>
+      <stop offset="100%" stop-color="#191d24"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#606a7d" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#343b48" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="blade" x1="20" y1="16" x2="108" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f7f9fc"/>
+      <stop offset="55%" stop-color="#cfd6e2"/>
+      <stop offset="100%" stop-color="#96a0b2"/>
+    </linearGradient>
+    <radialGradient id="dot" cx="36%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#ff655c"/>
+      <stop offset="60%" stop-color="#e2231a"/>
+      <stop offset="100%" stop-color="#9e110b"/>
+    </radialGradient>
+  </defs>
+  <rect x="5" y="5" width="118" height="118" rx="28" fill="url(#bg)" stroke="url(#ring)" stroke-width="2.5"/>
+  <circle cx="64" cy="64" r="46" fill="#0f1217"/>
+  <g transform="translate(64,64)">
+    <path fill="url(#blade)" d="M-5,-12 C-15,-30 -5,-44 12,-42 C23,-41 25,-28 16,-20 C10,-15 7,-11 5,-9 Z"/>
+    <path fill="url(#blade)" transform="rotate(72)" d="M-5,-12 C-15,-30 -5,-44 12,-42 C23,-41 25,-28 16,-20 C10,-15 7,-11 5,-9 Z"/>
+    <path fill="url(#blade)" transform="rotate(144)" d="M-5,-12 C-15,-30 -5,-44 12,-42 C23,-41 25,-28 16,-20 C10,-15 7,-11 5,-9 Z"/>
+    <path fill="url(#blade)" transform="rotate(216)" d="M-5,-12 C-15,-30 -5,-44 12,-42 C23,-41 25,-28 16,-20 C10,-15 7,-11 5,-9 Z"/>
+    <path fill="url(#blade)" transform="rotate(288)" d="M-5,-12 C-15,-30 -5,-44 12,-42 C23,-41 25,-28 16,-20 C10,-15 7,-11 5,-9 Z"/>
+    <circle r="15.5" fill="#181c23" stroke="#3c4454" stroke-width="2"/>
+    <circle r="9.5" fill="url(#dot)"/>
+  </g>
+</svg>

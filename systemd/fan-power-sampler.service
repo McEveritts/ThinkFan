@@ -1,0 +1,38 @@
+[Unit]
+Description=ThinkFan Live CPU Wattage Sampler & Thermal Watchdog
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/fan-power-ctl sample-power --interval 2
+Restart=on-failure
+RestartSec=3
+Nice=10
+RuntimeDirectory=fan-power-ctl
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=fan-power-ctl
+StateDirectoryMode=0755
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=none
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+ReadWritePaths=/run/fan-power-ctl /var/lib/fan-power-ctl -/proc/acpi/ibm/fan -/sys/class/hwmon
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

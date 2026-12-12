@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.fan-power-control"
+          path="/org/gnome/shell/extensions/fan-power-control/">
+    <key name="fan-mode" type="s">
+      <choices>
+        <choice value="quiet"/>
+        <choice value="auto"/>
+        <choice value="max"/>
+        <choice value="manual"/>
+      </choices>
+      <default>'auto'</default>
+      <summary>Selected fan speed mode</summary>
+    </key>
+    <key name="fan-manual-pct" type="i">
+      <range min="0" max="100"/>
+      <default>57</default>
+      <summary>Manual fan speed percentage</summary>
+    </key>
+    <key name="power-mode" type="s">
+      <choices>
+        <choice value="saver"/>
+        <choice value="balanced"/>
+        <choice value="boost"/>
+        <choice value="manual"/>
+      </choices>
+      <default>'balanced'</default>
+      <summary>Selected CPU power limit mode</summary>
+    </key>
+    <key name="power-manual-watts" type="i">
+      <range min="5" max="250"/>
+      <default>15</default>
+      <summary>Manual CPU long-term power limit in watts</summary>
+    </key>
+  </schema>
+</schemalist>
