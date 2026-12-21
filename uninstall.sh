@@ -11,6 +11,7 @@ POLICY_DST="/usr/share/polkit-1/actions/org.local.fanpowerctl.policy"
 RULES_DST="/etc/polkit-1/rules.d/50-fan-power-ctl.rules"
 MODPROBE_DST="/etc/modprobe.d/thinkpad-fan-control.conf"
 SERVICE_DST="/etc/systemd/system/fan-power-sampler.service"
+FOLLOW_SERVICE_DST="/etc/systemd/system/fan-power-follow.service"
 
 TARGET_USER="${SUDO_USER:-${USER:-$(id -un)}}"
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6 || true)"
@@ -50,12 +51,12 @@ fi
 echo "Removed user extension and local ThinkFan shortcuts for $TARGET_USER."
 
 if [[ "$(id -u)" -eq 0 ]]; then
-    systemctl disable --now fan-power-sampler.service 2>/dev/null || true
+    systemctl disable --now fan-power-follow.service fan-power-sampler.service 2>/dev/null || true
     if [[ -x "$HELPER_DST" ]]; then
         "$HELPER_DST" set-fan auto >/dev/null 2>&1 || true
         "$HELPER_DST" set-power preset balanced >/dev/null 2>&1 || true
     fi
-    rm -f "$HELPER_DST" "$APP_DST" "$HICOLOR_APP_ICON" "$DESKTOP_DST" "$POLICY_DST" "$RULES_DST" "$MODPROBE_DST" "$SERVICE_DST"
+    rm -f "$HELPER_DST" "$APP_DST" "$HICOLOR_APP_ICON" "$DESKTOP_DST" "$POLICY_DST" "$RULES_DST" "$MODPROBE_DST" "$SERVICE_DST" "$FOLLOW_SERVICE_DST"
     rm -rf "$APP_ICON_SHARE" /run/fan-power-ctl /var/lib/fan-power-ctl
     if [[ -f /etc/throttled.conf.fan-power-ctl.bak ]]; then
         echo "Note: original /etc/throttled.conf backup preserved at /etc/throttled.conf.fan-power-ctl.bak (restore manually if desired)."
@@ -63,7 +64,7 @@ if [[ "$(id -u)" -eq 0 ]]; then
     systemctl daemon-reload 2>/dev/null || true
     command -v update-desktop-database >/dev/null && update-desktop-database /usr/local/share/applications 2>/dev/null || true
     command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t -f /usr/local/share/icons/hicolor 2>/dev/null || true
-    echo "Removed system ThinkFan app, helper, sampler service, Polkit files, and modprobe drop-in."
+    echo "Removed system ThinkFan app, helper, sampler and follow services, Polkit files, and modprobe drop-in."
 else
     echo "Run with sudo as well to remove system files ($APP_DST, $HELPER_DST, Polkit, systemd unit)."
 fi

@@ -13,6 +13,7 @@ POLICY_DST="/usr/share/polkit-1/actions/org.local.fanpowerctl.policy"
 RULES_DST="/etc/polkit-1/rules.d/50-fan-power-ctl.rules"
 MODPROBE_DST="/etc/modprobe.d/thinkpad-fan-control.conf"
 SERVICE_DST="/etc/systemd/system/fan-power-sampler.service"
+FOLLOW_SERVICE_DST="/etc/systemd/system/fan-power-follow.service"
 
 USER_ONLY=0
 SKIP_POLKIT_RULE=0
@@ -115,10 +116,11 @@ install_system_files() {
     fi
 
     install -o root -g root -m 0644 "$REPO_DIR/systemd/fan-power-sampler.service" "$SERVICE_DST"
+    install -o root -g root -m 0644 "$REPO_DIR/systemd/fan-power-follow.service" "$FOLLOW_SERVICE_DST"
     systemctl daemon-reload
-    systemctl enable fan-power-sampler.service
-    systemctl restart fan-power-sampler.service
-    echo "Installed and started $SERVICE_DST"
+    systemctl enable fan-power-sampler.service fan-power-follow.service
+    systemctl restart fan-power-sampler.service fan-power-follow.service
+    echo "Installed and started $SERVICE_DST and $FOLLOW_SERVICE_DST"
 
     command -v update-desktop-database >/dev/null && update-desktop-database /usr/local/share/applications 2>/dev/null || true
     command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t -f /usr/local/share/icons/hicolor 2>/dev/null || true

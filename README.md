@@ -14,6 +14,7 @@ Precision Linux desktop cockpit and top-bar controller for **ThinkPad fan speed*
   - Recessed telemetry cluster showing live **CPU Temp**, **Live Draw (W)**, **Fan Speed (RPM)**, and a 2-minute dual-channel Cairo sparkline with an active **PL1** reference line.
   - **Fan Speed**: 3 presets (**Quiet**, **Auto**, **Max**) + **Manual** slider with `−` / `+` steppers and exact level ticks (`0–7` on ThinkPad `thinkpad_acpi`, `0–100%` on generic `hwmon`).
   - **CPU Power Limit**: 3 presets (**Saver**, **Balanced**, **Boost**) + **Manual** watt slider writing both Intel RAPL MSR (`intel-rapl:0`) and MMIO (`intel-rapl-mmio:0`) limits, plus automatic `/etc/throttled.conf` sync when `throttled.service` is active.
+  - **GNOME power mode, both ways**: each preset switches `power-profiles-daemon` (Saver → Power Saver, Balanced → Balanced, Boost → Performance), so the CPU energy preference (EPP) and firmware `platform_profile` follow it. `fan-power-follow.service` does the reverse: picking a power mode in GNOME (or GNOME's automatic low-battery Power Saver) applies the matching ThinkFan preset within ~2 s.
   - Integrated top-bar tray indicator (`StatusNotifierItem` + `DBusMenu`) displaying live `W · °C` right in Ubuntu's top bar with quick-switch right-click presets and left-click toggle.
 - **Native GNOME Shell Extension (46–50)** (`extension/fan-power-control@local`):
   - Optional native top-bar popover with matching presets, sliders, and live `W · °C` readout.
@@ -33,6 +34,7 @@ Installs:
 - `/usr/local/bin/thinkfan-app` and `/usr/local/share/applications/org.local.ThinkFan.desktop` (**ThinkFan** in your app launcher)
 - `/usr/local/libexec/fan-power-ctl` (isolated `python3 -I` privileged hardware helper)
 - `/etc/systemd/system/fan-power-sampler.service` (hardened 2 s wattage sampler & thermal guard)
+- `/etc/systemd/system/fan-power-follow.service` (applies the preset matching GNOME's power mode)
 - `/usr/share/polkit-1/actions/org.local.fanpowerctl.policy` and `/etc/polkit-1/rules.d/50-fan-power-ctl.rules`
 - `/etc/modprobe.d/thinkpad-fan-control.conf` (`options thinkpad_acpi fan_control=1`, live-reloaded if possible)
 - `~/.local/share/gnome-shell/extensions/fan-power-control@local`

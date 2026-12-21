@@ -255,6 +255,88 @@ class FanPowerBackendTests(unittest.TestCase):
             max2 = ctl2.get_status()["power"]["max_w"]
             self.assertEqual(max1, max2)
 
+    def test_power_presets_route_through_power_profiles_daemon(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _build_thinkpad_tree(root)
+            ctl = MOD.HardwareController(root=root)
+
+            # A fake sysfs root must never reach the host's system bus.
+            with mock.patch.object(MOD.subprocess, "run", side_effect=AssertionError("busctl called")):
+                self.assertFalse(ctl._set_ppd_profile("performance"))
+
+            requested: list[str] = []
+            to_platform = {v: k for k, v in MOD.PPD_PROFILE_FOR_PLATFORM.items()}
+
+            def fake_daemon(profile: str) -> bool:
+                requested.append(profile)  # the daemon writes platform_profile itself
+                MOD.write_text(root / "sys/firmware/acpi/platform_profile", f"{to_platform[profile]}\n")
+                return True
+
+            with mock.patch.object(ctl, "_set_ppd_profile", side_effect=fake_daemon):
+                for preset, ppd, platform in (("boost", "performance", "performance"),
+                                              ("saver", "power-saver", "low-power"),
+                                              ("balanced", "balanced", "balanced")):
+                    res = ctl.set_power_preset(preset)
+                    self.assertEqual(requested[-1], ppd)
+                    self.assertEqual(res["power"]["platform_profile"], platform)
+
+            # Daemon unavailable: fall back to writing platform_profile directly.
+            with mock.patch.object(ctl, "_set_ppd_profile", return_value=False):
+                res = ctl.set_power_preset("boost")
+            self.assertEqual(res["power"]["platform_profile"], "performance")
+
+            # On the real root, the daemon is driven over the system bus.
+            host = MOD.HardwareController(root=Path("/"))
+            done = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(MOD, "_find_busctl", return_value="/usr/bin/busctl"), \
+                    mock.patch.object(MOD.subprocess, "run", return_value=done) as run:
+                self.assertTrue(host._set_ppd_profile("performance"))
+            self.assertEqual(run.call_args.args[0][-3:], ["ActiveProfile", "s", "performance"])
+
+    def test_follows_gnome_power_mode_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _build_thinkpad_tree(root)
+            profile = root / "sys/firmware/acpi/platform_profile"
+            pl1 = root / "sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw"
+            ctl = MOD.HardwareController(root=root)
+
+            # First look (fresh boot): record the profile, leave the limits alone.
+            self.assertIsNone(ctl.follow_platform_profile())
+            self.assertEqual(MOD.load_json(root / MOD.STATE_REL_PATH)["platform_profile_seen"], "performance")
+            self.assertEqual(pl1.read_text().strip(), "28000000")
+
+            # GNOME switches to Power Saver -> Saver preset.
+            profile.write_text("low-power\n")
+            self.assertEqual(ctl.follow_platform_profile(), "saver")
+            state = MOD.load_json(root / MOD.STATE_REL_PATH)
+            self.assertEqual((state["power_mode"], state["platform_profile_seen"]), ("saver", "low-power"))
+            self.assertEqual(pl1.read_text().strip(), "10000000")
+            self.assertIsNone(ctl.follow_platform_profile())  # no change, no re-apply
+
+            # GNOME back to Performance -> Boost preset.
+            profile.write_text("performance\n")
+            self.assertEqual(ctl.follow_platform_profile(), "boost")
+            self.assertEqual(MOD.load_json(root / MOD.STATE_REL_PATH)["power_mode"], "boost")
+
+            # ThinkFan's own preset and manual changes are not mistaken for GNOME changes.
+            ctl.set_power_preset("balanced")
+            self.assertIsNone(ctl.follow_platform_profile())
+            ctl.set_power_manual(20)
+            self.assertIsNone(ctl.follow_platform_profile())
+            self.assertEqual(MOD.load_json(root / MOD.STATE_REL_PATH)["power_mode"], "manual")
+
+            # A failed apply is recorded so it isn't retried every tick.
+            profile.write_text("low-power\n")
+            with mock.patch.object(ctl, "_apply_rapl_limits", side_effect=MOD.ControlError("rapl gone")):
+                with self.assertRaises(MOD.ControlError):
+                    ctl.follow_platform_profile()
+            self.assertIsNone(ctl.follow_platform_profile())
+
+            # The loop survives one tick and stops on its own.
+            ctl.follow_power_profile_loop(interval_s=0.5, iterations=1)
+
     def test_concurrent_fan_and_power_writes_preserve_both_in_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -376,6 +458,15 @@ class FanPowerBackendTests(unittest.TestCase):
         )
         self.assertEqual(p2.returncode, 2)
         self.assertIn("pkexec", json.loads(p2.stdout)["error"])
+
+        p3 = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "follow-power-profile"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(p3.returncode, 2)
+        self.assertIn("pkexec", json.loads(p3.stdout)["error"])
 
     def test_live_unprivileged_status_json(self) -> None:
         proc = subprocess.run([sys.executable, str(SCRIPT_PATH), "status"], capture_output=True, text=True)

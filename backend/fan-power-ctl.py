@@ -13,6 +13,7 @@ Privileged usage (via root / pkexec / systemd):
     fan-power-ctl set-power manual <watts>
     fan-power-ctl enable-thinkpad-fan
     fan-power-ctl sample-power [--interval 2]   (systemd only; blocked under pkexec)
+    fan-power-ctl follow-power-profile [--interval 2]   (systemd only; blocked under pkexec)
 """
 
 from __future__ import annotations
@@ -56,6 +57,16 @@ MODPROBE_REL_PATH = Path("etc/modprobe.d/thinkpad-fan-control.conf")
 THROTTLED_CONF_REL_PATH = Path("etc/throttled.conf")
 THROTTLED_BACKUP_REL_PATH = Path("etc/throttled.conf.fan-power-ctl.bak")
 LIVE_POWER_MAX_AGE_S = 15.0
+
+# Presets switch profiles through power-profiles-daemon, which sets the CPU energy preference (EPP)
+# together with the firmware platform_profile. Writing platform_profile alone leaves EPP behind,
+# and the daemon later restores its own saved profile over it.
+PPD_PROFILE_FOR_PLATFORM = {"low-power": "power-saver", "balanced": "balanced", "performance": "performance"}
+PRESET_FOR_PLATFORM = {"low-power": "saver", "balanced": "balanced", "performance": "boost"}
+PPD_BUS_TARGETS = (
+    ("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles", "org.freedesktop.UPower.PowerProfiles"),
+    ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles"),
+)
 
 
 class ControlError(Exception):
@@ -170,6 +181,13 @@ def _find_modprobe() -> str:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
     raise ControlError("modprobe binary was not found on this system.")
+
+
+def _find_busctl() -> str | None:
+    for candidate in ("/usr/bin/busctl", "/bin/busctl"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 class HardwareController:
@@ -819,16 +837,39 @@ class HardwareController:
         choices = choices_raw.split() if choices_raw else []
         return current, choices
 
+    def _set_ppd_profile(self, ppd_profile: str) -> bool:
+        """Switch power-profiles-daemon's active profile. Returns False if the daemon is unreachable."""
+        if self.root != Path("/"):
+            return False  # fake sysfs roots (tests) must never touch the host's system bus
+        busctl = _find_busctl()
+        if busctl is None:
+            return False
+        for name, obj, iface in PPD_BUS_TARGETS:
+            try:
+                res = subprocess.run(
+                    [busctl, "--system", "set-property", name, obj, iface, "ActiveProfile", "s", ppd_profile],
+                    capture_output=True, text=True, timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+            if res.returncode == 0:
+                return True
+        return False
+
     def _write_platform_profile(self, desired: str) -> None:
         profile_path = self.root / "sys/firmware/acpi/platform_profile"
         _, choices = self._read_platform_profile()
         if not profile_path.exists() or desired not in choices:
+            return
+        ppd_profile = PPD_PROFILE_FOR_PLATFORM.get(desired)
+        if ppd_profile and self._set_ppd_profile(ppd_profile) and read_text(profile_path) == desired:
             return
         write_text(profile_path, f"{desired}\n")
 
     def get_power_info(self) -> dict[str, Any]:
         zones = self._find_rapl_package_zones()
         platform_profile, choices = self._read_platform_profile()
+        epp = read_text(self.root / "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
         lap_mode_val = read_int(self.root / "sys/devices/platform/thinkpad_acpi/dytc_lapmode")
         lap_mode = lap_mode_val == 1
         live_w, live_source, live_scope = self._get_live_power_watts()
@@ -876,6 +917,7 @@ class HardwareController:
                 "max_pl2_w": spec["max_pl2_w"],
                 "platform_profile": platform_profile,
                 "platform_profile_choices": choices,
+                "energy_performance_preference": epp,
                 "lap_mode": lap_mode,
                 "throttled_active": throttled_enabled,
                 "throttled_autoreload": throttled_autoreload,
@@ -902,6 +944,7 @@ class HardwareController:
             "max_pl2_w": spec["max_pl2_w"],
             "platform_profile": platform_profile,
             "platform_profile_choices": choices,
+            "energy_performance_preference": epp,
             "lap_mode": lap_mode,
             "throttled_active": throttled_enabled,
             "throttled_autoreload": throttled_autoreload,
@@ -1192,31 +1235,88 @@ class HardwareController:
         if preset not in POWER_PRESETS:
             raise ControlError(f"Unsupported power preset {preset!r}. Expected one of: {', '.join(POWER_PRESETS)}.")
         with self._exclusive_lock():
-            info = self.get_power_info()
-            backend = info["backend"]
-            preset_cfg = info["presets"][preset]
-            warnings: list[str] = []
-
-            if backend == "intel-rapl":
-                self._ensure_baseline(info["nominal_tdp_w"] or 15.0, info["pl1_w"], info["pl2_w"])
-                _, t_warn = self._sync_throttled_conf(preset_cfg["pl1_w"], preset_cfg["pl2_w"])
-                if t_warn:
-                    warnings.append(t_warn)
-                self._write_platform_profile(preset_cfg["platform_profile"])
-                r_warn = self._apply_rapl_limits(preset_cfg["pl1_w"], preset_cfg["pl2_w"])
-                if r_warn:
-                    warnings.append(r_warn)
-            elif backend == "platform-profile":
-                self._write_platform_profile(preset_cfg["platform_profile"])
-            else:
-                raise ControlError("No controllable CPU power limit interface was detected on this system.")
-
-            self._update_state_locked(
-                power_mode=preset,
-                power_target_pl1_w=preset_cfg["pl1_w"],
-                power_target_pl2_w=preset_cfg["pl2_w"],
-            )
+            warnings = self._apply_power_preset_locked(preset)
             return self.get_status(warning=" ".join(warnings) if warnings else None)
+
+    def _apply_power_preset_locked(self, preset: str) -> list[str]:
+        info = self.get_power_info()
+        backend = info["backend"]
+        preset_cfg = info["presets"][preset]
+        warnings: list[str] = []
+
+        if backend == "intel-rapl":
+            self._ensure_baseline(info["nominal_tdp_w"] or 15.0, info["pl1_w"], info["pl2_w"])
+            _, t_warn = self._sync_throttled_conf(preset_cfg["pl1_w"], preset_cfg["pl2_w"])
+            if t_warn:
+                warnings.append(t_warn)
+            self._write_platform_profile(preset_cfg["platform_profile"])
+            r_warn = self._apply_rapl_limits(preset_cfg["pl1_w"], preset_cfg["pl2_w"])
+            if r_warn:
+                warnings.append(r_warn)
+        elif backend == "platform-profile":
+            self._write_platform_profile(preset_cfg["platform_profile"])
+        else:
+            raise ControlError("No controllable CPU power limit interface was detected on this system.")
+
+        self._update_state_locked(
+            power_mode=preset,
+            power_target_pl1_w=preset_cfg["pl1_w"],
+            power_target_pl2_w=preset_cfg["pl2_w"],
+            platform_profile_seen=self._read_platform_profile()[0],
+        )
+        return warnings
+
+    def follow_platform_profile(self) -> str | None:
+        """Switch to the preset matching a platform_profile change made outside ThinkFan: GNOME's
+        power mode, GNOME's automatic low-battery Power Saver, or a firmware hotkey.
+        Returns the preset applied, or None when nothing changed."""
+        with self._exclusive_lock():
+            current, _ = self._read_platform_profile()
+            if current is None:
+                return None
+            state = load_json(self.state_path)
+            seen = state.get("platform_profile_seen")
+            if current == seen:
+                return None
+            preset = PRESET_FOR_PLATFORM.get(current)
+            # First look (after boot or upgrade), an unmapped profile, or already on the matching
+            # preset: record the profile and leave the limits alone.
+            if seen is None or preset is None or preset == state.get("power_mode"):
+                self._update_state_locked(platform_profile_seen=current)
+                return None
+            try:
+                self._apply_power_preset_locked(preset)
+            except ControlError:
+                self._update_state_locked(platform_profile_seen=current)  # don't retry every tick
+                raise
+            return preset
+
+    def follow_power_profile_loop(self, interval_s: float = 2.0, *, iterations: int = 0) -> None:
+        if not math.isfinite(interval_s) or interval_s < 0.5 or interval_s > 10.0:
+            raise ControlError("Follow interval must be a finite number between 0.5 and 10 seconds.")
+        stop = False
+
+        def _handle_stop(_signum: int, _frame: Any) -> None:
+            nonlocal stop
+            stop = True
+
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
+        count = 0
+        while not stop:
+            try:
+                before = load_json(self.state_path).get("platform_profile_seen")
+                preset = self.follow_platform_profile()
+                if preset:
+                    print(f"power mode {before} -> {self._read_platform_profile()[0]}: applied {preset} preset", flush=True)
+            except (ControlError, OSError) as exc:
+                print(f"follow-power-profile: {exc}", file=sys.stderr, flush=True)
+            count += 1
+            if iterations > 0 and count >= iterations:
+                break
+            deadline = time.monotonic() + interval_s
+            while not stop and time.monotonic() < deadline:
+                time.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
 
     def set_power_manual(self, watts: int) -> dict[str, Any]:
         with self._exclusive_lock():
@@ -1253,6 +1353,7 @@ class HardwareController:
                 power_manual_w=watts,
                 power_target_pl1_w=watts,
                 power_target_pl2_w=pl2_w,
+                platform_profile_seen=self._read_platform_profile()[0],
             )
             return self.get_status(warning=" ".join(warnings) if warnings else None)
 
@@ -1306,6 +1407,9 @@ def build_parser() -> argparse.ArgumentParser:
     sampler = sub.add_parser("sample-power", help="Continuously sample live CPU package wattage.")
     sampler.add_argument("--interval", type=float, default=2.0, help="Sampling interval in seconds (0.5-10).")
     sampler.add_argument("--iterations", type=int, default=0, help=argparse.SUPPRESS)
+    follower = sub.add_parser("follow-power-profile", help="Apply the power preset matching GNOME's power mode.")
+    follower.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds (0.5-10).")
+    follower.add_argument("--iterations", type=int, default=0, help=argparse.SUPPRESS)
 
     fan_parser = sub.add_parser("set-fan", help="Configure fan speed.")
     fan_sub = fan_parser.add_subparsers(dest="fan_action", required=True)
@@ -1339,6 +1443,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sample-power" and "PKEXEC_UID" in os.environ:
         print(json.dumps({"ok": False, "error": "sample-power cannot be run via pkexec; use fan-power-sampler.service."}))
         return 2
+    if args.command == "follow-power-profile" and "PKEXEC_UID" in os.environ:
+        print(json.dumps({"ok": False, "error": "follow-power-profile cannot be run via pkexec; use fan-power-follow.service."}))
+        return 2
 
     ctl = HardwareController(root=root)
     try:
@@ -1350,6 +1457,9 @@ def main(argv: list[str] | None = None) -> int:
             result = ctl.enable_thinkpad_fan()
         elif args.command == "sample-power":
             ctl.sample_power_loop(interval_s=args.interval, iterations=args.iterations)
+            return 0
+        elif args.command == "follow-power-profile":
+            ctl.follow_power_profile_loop(interval_s=args.interval, iterations=args.iterations)
             return 0
         elif args.command == "set-fan":
             if args.fan_action == "auto":
