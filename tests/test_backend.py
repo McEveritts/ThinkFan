@@ -438,6 +438,29 @@ class FanPowerBackendTests(unittest.TestCase):
             self.assertIn("monotonic_s", written)
             self.assertIn("watchdog_managed", written)
 
+    def test_cpu_clock_averages_active_cores_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _build_thinkpad_tree(root)
+            ctl = MOD.HardwareController(root=root)
+            # No cpufreq driver (e.g. in a VM): report nothing rather than fail the whole status.
+            self.assertEqual(ctl.get_status()["cpu"], {"clock_mhz": None, "max_clock_mhz": None})
+
+            def set_clocks(*khz: str) -> None:
+                for i, cur in enumerate(khz):
+                    policy = root / f"sys/devices/system/cpu/cpufreq/policy{i}"
+                    _write(policy / "cpuinfo_min_freq", "400000\n")
+                    _write(policy / "cpuinfo_max_freq", f"{4_900_000 if i == 0 else 4_700_000}\n")
+                    _write(policy / "scaling_cur_freq", f"{cur}\n")
+
+            # Idle cores sit at the minimum and an offline core has no number; neither counts.
+            set_clocks("4300000", "4500000", "400000", "<unknown>")
+            self.assertEqual(ctl.get_status()["cpu"], {"clock_mhz": 4400, "max_clock_mhz": 4900})
+
+            # Every core idle: the minimum is the real clock.
+            set_clocks("400000", "400000", "400000", "400000")
+            self.assertEqual(ctl.get_status()["cpu"]["clock_mhz"], 400)
+
     def test_privileged_guards_block_sys_root_and_pkexec_sample_power(self) -> None:
         env = os.environ.copy()
         env["PKEXEC_UID"] = "1000"

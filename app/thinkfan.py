@@ -3,7 +3,7 @@
 
 Features:
 - Standalone desktop application ("ThinkFan") with recessed telemetry cluster
-  (live Temp, Live Draw, Fan Speed tiles + 2-minute dual-channel Cairo sparkline)
+  (live Temp, Live Draw, Fan Speed tiles + 2-minute Power/Temp/Clock Cairo sparkline)
   and lifted control deck (3 presets + manual slider + step nudgers for both
   Fan Speed and CPU Power Limit).
 - Integrated top-bar StatusNotifierItem (live wattage + temperature readout and
@@ -818,7 +818,11 @@ def _temp_tier_rgb(temp_c: float | None) -> tuple[float, float, float]:
 
 
 class TelemetryGraph(Gtk.Widget):
-    """Dual-channel real-time Power (W) + Temp (°C) sparkline with PL1 reference line."""
+    """Real-time Power (W), Temp (°C) and CPU Clock (GHz) sparkline with PL1 reference line."""
+
+    POWER_RGB = (0.96, 0.62, 0.04)  # amber
+    TEMP_RGB = (0.98, 0.44, 0.52)   # coral-rose
+    CLOCK_RGB = (0.55, 0.49, 0.96)  # violet
 
     def __init__(self) -> None:
         super().__init__()
@@ -826,13 +830,27 @@ class TelemetryGraph(Gtk.Widget):
         self.set_hexpand(True)
         self.power_samples: deque[float | None] = deque(maxlen=HISTORY_MAX_POINTS)
         self.temp_samples: deque[float | None] = deque(maxlen=HISTORY_MAX_POINTS)
+        self.clock_samples: deque[float | None] = deque(maxlen=HISTORY_MAX_POINTS)
         self.pl1_target_w: float = 15.0
         self.max_power_w: float = 35.0
+        self.max_clock_mhz: float = 5000.0
         self.sample_interval_s: int = POLL_OPEN_SECONDS
 
-    def push(self, live_w: float | None, temp_c: float | None, pl1_w: float | None, max_w: float) -> None:
+    def push(
+        self,
+        live_w: float | None,
+        temp_c: float | None,
+        clock_mhz: float | None,
+        *,
+        pl1_w: float | None,
+        max_w: float,
+        max_clock_mhz: float | None,
+    ) -> None:
         self.power_samples.append(live_w)
         self.temp_samples.append(temp_c)
+        self.clock_samples.append(clock_mhz)
+        if max_clock_mhz:
+            self.max_clock_mhz = float(max_clock_mhz)
         if pl1_w is not None:
             self.pl1_target_w = float(pl1_w)
         self.max_power_w = max(20.0, float(max_w))
@@ -958,29 +976,31 @@ class TelemetryGraph(Gtk.Widget):
         cr.restore()
 
         # Build right-aligned coordinate series
-        count = max(len(self.power_samples), len(self.temp_samples))
+        count = len(self.power_samples)
         latest_pwr = next((float(v) for v in reversed(self.power_samples) if v is not None), None)
         latest_tmp = next((float(v) for v in reversed(self.temp_samples) if v is not None), None)
+        latest_clk = next((float(v) for v in reversed(self.clock_samples) if v is not None), None)
 
         if count > 0:
             step_x = plot_w / max(1, HISTORY_MAX_POINTS - 1)
             start_slot = HISTORY_MAX_POINTS - count
 
-            pwr_pts: list[tuple[float, float]] = []
-            for idx, pwr in enumerate(self.power_samples):
-                if pwr is None:
-                    continue
-                x = pad_l + (start_slot + idx) * step_x
-                p_norm = max(0.0, min(1.0, float(pwr) / max_w))
-                pwr_pts.append((x, bottom_y - p_norm * plot_h))
+            def points(samples: deque[float | None], lo: float, hi: float) -> list[tuple[float, float]]:
+                return [
+                    (
+                        pad_l + (start_slot + idx) * step_x,
+                        bottom_y - max(0.0, min(1.0, (float(val) - lo) / (hi - lo))) * plot_h,
+                    )
+                    for idx, val in enumerate(samples)
+                    if val is not None
+                ]
 
-            temp_pts: list[tuple[float, float]] = []
-            for idx, temp in enumerate(self.temp_samples):
-                if temp is None:
-                    continue
-                x = pad_l + (start_slot + idx) * step_x
-                t_norm = max(0.0, min(1.0, (float(temp) - 35.0) / 65.0))
-                temp_pts.append((x, bottom_y - t_norm * plot_h))
+            pwr_pts = points(self.power_samples, 0.0, max_w)
+            # Drawn in this order, each on its own full-height scale; temp stays on top of clock.
+            line_series = (
+                (points(self.clock_samples, 0.0, self.max_clock_mhz), self.CLOCK_RGB),
+                (points(self.temp_samples, 35.0, 100.0), self.TEMP_RGB),
+            )
 
             cr.save()
             cr.rectangle(pad_l - 1, pad_t - 4, plot_w + 6, plot_h + 6)
@@ -1021,14 +1041,15 @@ class TelemetryGraph(Gtk.Widget):
                     cr.stroke()
                     cr.restore()
 
-            # 2. Temp (°C) — Unfilled crisp coral-rose curve (distinct from Amber power & Cyan fan in all states)
-            if temp_pts and len(temp_pts) >= 2:
-                self._trace_monotone(cr, temp_pts)
-                cr.set_source_rgba(0.98, 0.44, 0.52, 0.94)
-                cr.set_line_width(1.75)
-                cr.set_line_join(cairo.LINE_JOIN_ROUND)
-                cr.set_line_cap(cairo.LINE_CAP_ROUND)
-                cr.stroke()
+            # 2. Clock (GHz) and Temp (°C) — unfilled lines, distinct from amber power & cyan fan in all states
+            for pts, rgb in line_series:
+                if len(pts) >= 2:
+                    self._trace_monotone(cr, pts)
+                    cr.set_source_rgba(*rgb, 0.94)
+                    cr.set_line_width(1.75)
+                    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+                    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                    cr.stroke()
 
             if use_left_fade:
                 pat = cr.pop_group()
@@ -1042,18 +1063,19 @@ class TelemetryGraph(Gtk.Widget):
             cr.restore()
 
             # Glowing end dots (drawn unclipped on plot right edge)
-            if temp_pts:
-                tx, ty = temp_pts[-1]
-                cr.set_source_rgba(0.98, 0.44, 0.52, 0.28)
-                cr.arc(tx, ty, 4.6, 0, math.tau)
-                cr.fill()
-                cr.set_source_rgba(0.98, 0.44, 0.52, 1.0)
-                cr.arc(tx, ty, 2.3, 0, math.tau)
-                cr.fill()
+            for pts, rgb in line_series:
+                if pts:
+                    ex, ey = pts[-1]
+                    cr.set_source_rgba(*rgb, 0.28)
+                    cr.arc(ex, ey, 4.6, 0, math.tau)
+                    cr.fill()
+                    cr.set_source_rgba(*rgb, 1.0)
+                    cr.arc(ex, ey, 2.3, 0, math.tau)
+                    cr.fill()
 
             if pwr_pts:
                 px, py = pwr_pts[-1]
-                pr, pg, pb = (0.98, 0.52, 0.20) if (latest_pwr or 0) > self.pl1_target_w + 1.0 else (0.96, 0.62, 0.04)
+                pr, pg, pb = (0.98, 0.52, 0.20) if (latest_pwr or 0) > self.pl1_target_w + 1.0 else self.POWER_RGB
                 cr.set_source_rgba(pr, pg, pb, 0.30)
                 cr.arc(px, py, 4.8, 0, math.tau)
                 cr.fill()
@@ -1091,24 +1113,18 @@ class TelemetryGraph(Gtk.Widget):
         cr.set_font_size(9.8)
         pwr_legend = f"Power {latest_pwr:.1f}W" if latest_pwr is not None else "Power (W)"
         tmp_legend = f"Temp {round(latest_tmp)}°C" if latest_tmp is not None else "Temp (°C)"
+        clk_legend = f"Clock {latest_clk / 1000.0:.2f}GHz" if latest_clk is not None else "Clock (GHz)"
 
         x_cur = pad_l + 4.0
-        cr.set_source_rgba(0.96, 0.62, 0.04, 0.98)
-        cr.arc(x_cur, 9.0, 2.8, 0, math.tau)
-        cr.fill()
-        x_cur += 6.5
-        cr.set_source_rgba(0.84, 0.87, 0.92, 0.94)
-        cr.move_to(x_cur, 12.2)
-        cr.show_text(pwr_legend)
-        x_cur += cr.text_extents(pwr_legend).x_advance + 14.0
-
-        cr.set_source_rgba(0.98, 0.44, 0.52, 0.98)
-        cr.arc(x_cur, 9.0, 2.8, 0, math.tau)
-        cr.fill()
-        x_cur += 6.5
-        cr.set_source_rgba(0.84, 0.87, 0.92, 0.94)
-        cr.move_to(x_cur, 12.2)
-        cr.show_text(tmp_legend)
+        for text, rgb in ((pwr_legend, self.POWER_RGB), (tmp_legend, self.TEMP_RGB), (clk_legend, self.CLOCK_RGB)):
+            cr.set_source_rgba(*rgb, 0.98)
+            cr.arc(x_cur, 9.0, 2.8, 0, math.tau)
+            cr.fill()
+            x_cur += 6.5
+            cr.set_source_rgba(0.84, 0.87, 0.92, 0.94)
+            cr.move_to(x_cur, 12.2)
+            cr.show_text(text)
+            x_cur += cr.text_extents(text).x_advance + 14.0
 
         secs = min(HISTORY_MAX_POINTS * self.sample_interval_s, max(self.sample_interval_s, count * self.sample_interval_s))
         span_text = "2m live" if count >= HISTORY_MAX_POINTS else f"{secs}s live"
@@ -1791,7 +1807,7 @@ class ThinkFanWindow(Adw.ApplicationWindow):
                 self.power_scale.add_mark(w, Gtk.PositionType.BOTTOM, lbl or None)
 
 
-def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, float]]]:
+def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, float, float]]]:
     base_presets_fan = {
         "quiet": {"label": "Quiet", "level": "2", "percent": 29},
         "auto": {"label": "Auto", "level": "auto", "percent": 57},
@@ -1804,12 +1820,17 @@ def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, flo
     }
     if mode == "manual":
         history = [
-            (18.5 + 3.4 * math.sin(i * 0.22) + (i * 0.04), 68.5 + 4.8 * math.sin(i * 0.16 + 0.5))
+            (
+                18.5 + 3.4 * math.sin(i * 0.22) + (i * 0.04),
+                68.5 + 4.8 * math.sin(i * 0.16 + 0.5),
+                3350.0 + 330.0 * math.sin(i * 0.22 + 0.3) + i * 3.0,
+            )
             for i in range(59)
-        ] + [(21.8, 73.0)]
+        ] + [(21.8, 73.0, 3620.0)]
         status = {
             "ok": True,
             "sampler_watchdog": True,
+            "cpu": {"clock_mhz": 3620, "max_clock_mhz": 4900},
             "fan": {
                 "backend": "thinkpad",
                 "status": "enabled",
@@ -1853,12 +1874,17 @@ def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, flo
 
     if mode == "hot":
         history = [
-            (21.5 + 9.5 * (1.0 - math.exp(-i / 14.0)) + 1.4 * math.sin(i * 0.35), 74.0 + 20.0 * (1.0 - math.exp(-i / 18.0)))
+            (
+                21.5 + 9.5 * (1.0 - math.exp(-i / 14.0)) + 1.4 * math.sin(i * 0.35),
+                74.0 + 20.0 * (1.0 - math.exp(-i / 18.0)),
+                4300.0 - 640.0 * (1.0 - math.exp(-i / 20.0)) + 45.0 * math.sin(i * 0.5),
+            )
             for i in range(59)
-        ] + [(31.4, 94.0)]
+        ] + [(31.4, 94.0, 3640.0)]
         status = {
             "ok": True,
             "sampler_watchdog": True,
+            "cpu": {"clock_mhz": 3640, "max_clock_mhz": 4900},
             "fan": {
                 "backend": "thinkpad",
                 "status": "enabled",
@@ -1902,12 +1928,17 @@ def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, flo
 
     # Default: balanced
     history = [
-        (24.5 - 9.7 * (1.0 - math.exp(-i / 12.0)) + 0.9 * math.sin(i * 0.32), 78.5 - 10.5 * (1.0 - math.exp(-i / 14.0)))
+        (
+            24.5 - 9.7 * (1.0 - math.exp(-i / 12.0)) + 0.9 * math.sin(i * 0.32),
+            78.5 - 10.5 * (1.0 - math.exp(-i / 14.0)),
+            4150.0 - 1080.0 * (1.0 - math.exp(-i / 12.0)) + 90.0 * math.sin(i * 0.32),
+        )
         for i in range(59)
-    ] + [(14.8, 68.0)]
+    ] + [(14.8, 68.0, 3080.0)]
     status = {
         "ok": True,
         "sampler_watchdog": True,
+        "cpu": {"clock_mhz": 3080, "max_clock_mhz": 4900},
         "fan": {
             "backend": "thinkpad",
             "status": "enabled",
@@ -2036,8 +2067,15 @@ class ThinkFanApp(Adw.Application):
             self._sync_fan_mode(force=True)
             self._sync_power_mode(force=True)
             self._synced = True
-            for live_w, temp_c in history:
-                self.window.graph.push(live_w, temp_c, status["power"]["pl1_w"], status["power"]["max_w"])
+            for live_w, temp_c, clock_mhz in history:
+                self.window.graph.push(
+                    live_w,
+                    temp_c,
+                    clock_mhz,
+                    pl1_w=status["power"]["pl1_w"],
+                    max_w=status["power"]["max_w"],
+                    max_clock_mhz=status["cpu"]["max_clock_mhz"],
+                )
             if self._screenshot_path:
                 self.window.root_box.set_can_target(False)
             self._render_window()
@@ -2264,8 +2302,16 @@ class ThinkFanApp(Adw.Application):
         if push_history and self.window:
             pwr = data.get("power") or {}
             fan = data.get("fan") or {}
+            cpu = data.get("cpu") or {}
             live_w = pwr.get("live_w") if pwr.get("live_scope", "cpu") == "cpu" else None
-            self.window.graph.push(live_w, fan.get("temp_c"), pwr.get("pl1_w"), pwr.get("max_w", 35))
+            self.window.graph.push(
+                live_w,
+                fan.get("temp_c"),
+                cpu.get("clock_mhz"),
+                pl1_w=pwr.get("pl1_w"),
+                max_w=pwr.get("max_w", 35),
+                max_clock_mhz=cpu.get("max_clock_mhz"),
+            )
         self._render()
 
     def _is_thinkpad(self) -> bool:
