@@ -40,12 +40,11 @@ function clamp(value, min, max) {
     return Math.max(min, Math.min(max, value));
 }
 
-function pctToThinkpadLevel(pct, maxLevel = 7) {
-    return Math.round((clamp(pct, 0, 100) / 100) * maxLevel);
-}
-
-function thinkpadLevelToPct(level, maxLevel = 7) {
-    return Math.round((clamp(level, 0, maxLevel) / maxLevel) * 100);
+// Name of a fan setting: an EC level, or a percentage on PWM fans, which have no fixed levels.
+function fanStopName(stop) {
+    if (stop.level === undefined)
+        return `${stop.percent}%`;
+    return {'0': 'Off', 'full-speed': 'Full'}[stop.level] ?? `Lvl ${stop.level}`;
 }
 
 function readSmallTextFile(path) {
@@ -173,6 +172,7 @@ class FanPowerIndicator extends PanelMenu.Button {
         this._updatingUi = false;
 
         this._fanDragging = false;
+        this._fanStepFrom = 0;
         this._powerDragging = false;
         this._fanMarksKey = null;
         this._powerMarksKey = null;
@@ -427,9 +427,19 @@ class FanPowerIndicator extends PanelMenu.Button {
             if (this._updatingUi)
                 return;
             const rawPct = Math.round(clamp(this._fanSlider.value, 0, 1) * 100);
-            this._fanManualPct = this._isThinkpadFan()
-                ? thinkpadLevelToPct(pctToThinkpadLevel(rawPct, this._fanMaxLevel()), this._fanMaxLevel())
-                : rawPct;
+            let stop = this._fanStop(rawPct);
+            if (!this._fanDragging) {
+                if (!this._fanDebounceId)
+                    this._fanStepFrom = this._fanSliderPct();
+                // Arrow keys and scrolling move less than the gap between two speeds. Go to the next
+                // speed in that direction, so the slider can't snap back to where it started.
+                const start = this._fanStepFrom;
+                const stops = this._fanStops();
+                const from = stops.indexOf(this._fanStop(start));
+                if (from >= 0 && rawPct !== Math.round(start) && stop === stops[from])
+                    stop = stops[clamp(from + (rawPct > start ? 1 : -1), 0, stops.length - 1)];
+            }
+            this._fanManualPct = stop.percent;
             this._fanMode = 'manual';
             // Avoid rewriting slider.value re-entrantly so scroll/key steps can cross ThinkPad notches.
             this._renderFanSection(false);
@@ -458,14 +468,14 @@ class FanPowerIndicator extends PanelMenu.Button {
         });
 
         const scale = new St.BoxLayout({style_class: 'fpc-scale-row', x_expand: true});
-        this._fanMinLabel = new St.Label({text: 'Lvl 0 · Off', style_class: 'fpc-scale-label', x_expand: true});
+        this._fanMinLabel = new St.Label({text: 'Off', style_class: 'fpc-scale-label', x_expand: true});
         this._fanMidLabel = new St.Label({
-            text: 'Mid',
+            text: '50%',
             style_class: 'fpc-scale-label fpc-scale-mid',
             x_align: Clutter.ActorAlign.CENTER,
         });
         this._fanMaxLabel = new St.Label({
-            text: 'Lvl 7 · High',
+            text: '100%',
             style_class: 'fpc-scale-label fpc-scale-max',
             x_expand: true,
             x_align: Clutter.ActorAlign.END,
@@ -616,8 +626,28 @@ class FanPowerIndicator extends PanelMenu.Button {
         return (this._status?.fan?.backend ?? 'thinkpad') === 'thinkpad';
     }
 
-    _fanMaxLevel() {
-        return this._status?.fan?.max_level ?? 7;
+    // The fixed speeds the fan can hold, slowest first. Empty for PWM fans, which take any percentage.
+    _fanStops() {
+        return this._status?.fan?.stops ?? [];
+    }
+
+    // The setting a slider position selects: the nearest fixed speed, or pct itself on PWM fans.
+    _fanStop(pct) {
+        const stops = this._fanStops();
+        if (stops.length === 0)
+            return {percent: Math.round(pct)};
+        return stops.reduce((best, s) =>
+            Math.abs(s.percent - pct) < Math.abs(best.percent - pct) ? s : best);
+    }
+
+    // Where the slider belongs: the live speed in Quiet and Auto, otherwise the selected setting.
+    _fanSliderPct() {
+        if (this._fanMode === 'manual')
+            return this._fanStop(this._fanManualPct).percent;
+        const live = this._status?.fan?.percent;
+        if ((this._fanMode === 'quiet' || this._fanMode === 'auto') && typeof live === 'number')
+            return live;
+        return this._fanPresetPct(this._fanMode);
     }
 
     _powerBounds() {
@@ -643,7 +673,7 @@ class FanPowerIndicator extends PanelMenu.Button {
         const presets = this._status?.power?.presets;
         if (presets && presets[mode] && typeof presets[mode].pl1_w === 'number')
             return presets[mode].pl1_w;
-        const defaults = {saver: 10, balanced: 15, boost: 28};
+        const defaults = {saver: 10, balanced: 21, boost: 28};
         return defaults[mode] ?? 15;
     }
 
@@ -651,7 +681,7 @@ class FanPowerIndicator extends PanelMenu.Button {
         const presets = this._status?.fan?.presets;
         if (presets && presets[mode] && typeof presets[mode].percent === 'number')
             return presets[mode].percent;
-        const defaults = {quiet: 29, auto: 57, max: 100};
+        const defaults = {quiet: 41, auto: 57, max: 100};
         return defaults[mode] ?? 57;
     }
 
@@ -1023,19 +1053,14 @@ class FanPowerIndicator extends PanelMenu.Button {
     }
 
     _updateSliderMarks() {
-        const fanBackend = this._status?.fan?.backend ?? 'thinkpad';
-        const maxLevel = this._fanMaxLevel();
-        const fanKey = `${fanBackend}:${maxLevel}`;
+        const fanStops = this._fanStops();
+        const fanMarks = fanStops.length > 0 ? fanStops.map(s => s.percent) : [0, 25, 50, 75, 100];
+        const fanKey = fanMarks.join(':');
         if (fanKey !== this._fanMarksKey) {
             this._fanMarksKey = fanKey;
             this._fanSlider.clearMarks();
-            if (fanBackend === 'thinkpad') {
-                for (let i = 0; i <= maxLevel; i++)
-                    this._fanSlider.addMark(i / maxLevel);
-            } else {
-                for (const m of [0, 0.25, 0.5, 0.75, 1])
-                    this._fanSlider.addMark(m);
-            }
+            for (const pct of fanMarks)
+                this._fanSlider.addMark(pct / 100);
         }
 
         const {minW, maxW} = this._powerBounds();
@@ -1153,22 +1178,19 @@ class FanPowerIndicator extends PanelMenu.Button {
     _renderFanSection(updateSlider = true) {
         const fan = this._status?.fan;
         const isThinkpad = this._isThinkpadFan();
-        const maxLevel = this._fanMaxLevel();
-        const level = pctToThinkpadLevel(this._fanManualPct, maxLevel);
-        const quietLevel = fan?.quiet_level ?? 2;
+        const stop = this._fanStop(this._fanManualPct);
+        const rpmTag = typeof fan?.rpm === 'number' ? `${fan.rpm} RPM` : '--';
 
         if (this._fanMode === 'auto') {
-            this._fanValueLabel.text = 'Auto · EC';
+            this._fanValueLabel.text = `Auto · ${rpmTag}`;
         } else if (this._fanMode === 'quiet') {
-            this._fanValueLabel.text = isThinkpad ? `Quiet · Lvl ${quietLevel}` : `Quiet · ${this._fanPresetPct('quiet')}%`;
+            this._fanValueLabel.text = `Quiet · ${rpmTag}`;
         } else if (this._fanMode === 'max') {
             this._fanValueLabel.text = isThinkpad ? 'Max · Full' : 'Max · 100%';
-        } else if (isThinkpad) {
-            this._fanValueLabel.text = level === 0
-                ? 'Manual · Lvl 0 (Off)'
-                : `Manual · Lvl ${level} (${thinkpadLevelToPct(level, maxLevel)}%)`;
+        } else if (stop.rpm) {
+            this._fanValueLabel.text = `Manual · ${fanStopName(stop)} (~${stop.rpm} RPM)`;
         } else {
-            this._fanValueLabel.text = `Manual · ${this._fanManualPct}%`;
+            this._fanValueLabel.text = `Manual · ${fanStopName(stop)}`;
         }
 
         for (const [id, btn] of this._fanButtons) {
@@ -1178,15 +1200,9 @@ class FanPowerIndicator extends PanelMenu.Button {
                 btn.remove_style_class_name('fpc-segment-active');
         }
 
-        const sliderPct = this._fanMode === 'manual'
-            ? (isThinkpad ? thinkpadLevelToPct(level, maxLevel) : this._fanManualPct)
-            : (this._fanMode === 'auto' && typeof fan?.percent === 'number'
-                ? fan.percent
-                : this._fanPresetPct(this._fanMode));
-
         if (updateSlider && !this._fanDragging) {
             this._updatingUi = true;
-            this._fanSlider.value = clamp(sliderPct / 100, 0, 1);
+            this._fanSlider.value = clamp(this._fanSliderPct() / 100, 0, 1);
             this._updatingUi = false;
         }
 
@@ -1195,19 +1211,14 @@ class FanPowerIndicator extends PanelMenu.Button {
         else
             this._fanSliderBin.add_style_class_name('fpc-slider-muted');
 
-        if (isThinkpad) {
-            this._fanMinLabel.text = 'Lvl 0 · Off';
-            this._fanMidLabel.text = `Lvl ${Math.round(maxLevel / 2)}`;
-            this._fanMaxLabel.text = `Lvl ${maxLevel} · High`;
-        } else {
-            this._fanMinLabel.text = '0%';
-            this._fanMidLabel.text = '50%';
-            this._fanMaxLabel.text = '100%';
-        }
+        const maxRpm = fan?.max_rpm;
+        this._fanMinLabel.text = isThinkpad ? 'Off' : '0%';
+        this._fanMidLabel.text = maxRpm ? `${maxRpm / 2} RPM` : '50%';
+        this._fanMaxLabel.text = maxRpm ? `${maxRpm} RPM` : '100%';
 
         const tempC = fan?.temp_c ?? 0;
         this._fanWarnLabel.visible = this._fanMode === 'manual'
-            && (isThinkpad ? level === 0 : this._fanManualPct === 0)
+            && stop.percent === 0
             && tempC >= FAN_OFF_WARN_TEMP_C;
     }
 

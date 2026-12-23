@@ -19,6 +19,7 @@ Privileged usage (via root / pkexec / systemd):
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
 import fcntl
 import json
@@ -42,8 +43,27 @@ THERMAL_WINDOW_SIZE = 3
 THERMAL_WINDOW_HITS = 2
 THINKPAD_MAX_LEVEL = 7
 THINKPAD_QUIET_LEVEL = 2
+THINKPAD_LEVELS = (*(str(n) for n in range(THINKPAD_MAX_LEVEL + 1)), "full-speed")
+# Steady fan speed in RPM at each of THINKPAD_LEVELS, by DMI product_version. The steps are uneven,
+# some levels share a speed, and full-speed runs the fan well past level 7.
+THINKPAD_FAN_RPM = {
+    "ThinkPad X1 Carbon Gen 8": (0, 3020, 3020, 3870, 4640, 4640, 5270, 5270, 7300),
+}
+# Models not measured yet: evenly spaced levels, with level 7 at 75% of full speed.
+THINKPAD_FAN_RPM_ESTIMATE = (0, 750, 1500, 2250, 3000, 3750, 4500, 5250, 7000)
+# How Quiet and Auto follow temperature on ThinkPads. Slowest first: (level, step up to it at this °C,
+# step back down from it below this °C), compared with the average of the last FAN_CURVE_SAMPLES
+# readings so short spikes don't move the fan. Left alone, the EC's own Auto never exceeds level 7.
+FAN_CURVES = {
+    "quiet": ((str(THINKPAD_QUIET_LEVEL), 0, 0), ("3", 82, 75), ("5", 90, 82)),
+    "auto": (("auto", 0, 0), ("full-speed", 85, 78)),
+}
+FAN_CURVE_SAMPLES = 10
 HWMON_QUIET_PWM_PCT = 30
 HWMON_MIN_WARM_PCT = 15
+
+# At this sustained limit (PL1) and below, the burst limit (PL2) is the same: no bursting at low power.
+NO_BURST_MAX_W = 10
 
 FAN_PRESETS = ("quiet", "auto", "max")
 POWER_PRESETS = ("saver", "balanced", "boost")
@@ -146,18 +166,8 @@ def load_json(path: Path) -> dict[str, Any]:
         return {}
 
 
-def thinkpad_level_to_pct(level: str) -> int | None:
-    if level in ("full-speed", "disengaged"):
-        return 100
-    if level.isdigit():
-        num = max(0, min(THINKPAD_MAX_LEVEL, int(level)))
-        return round((num / THINKPAD_MAX_LEVEL) * 100)
-    return None
-
-
-def pct_to_thinkpad_level(pct: int) -> int:
-    clamped = max(0, min(100, pct))
-    return round((clamped / 100.0) * THINKPAD_MAX_LEVEL)
+def burst_limit_w(pl1_w: int, pl2_w: int) -> int:
+    return pl1_w if pl1_w <= NO_BURST_MAX_W else pl2_w
 
 
 def pct_to_pwm(pct: int) -> int:
@@ -200,6 +210,7 @@ class HardwareController:
         self.lock_path = root / LOCK_REL_PATH
         self.throttled_conf_path = root / THROTTLED_CONF_REL_PATH
         self.throttled_backup_path = root / THROTTLED_BACKUP_REL_PATH
+        self._fan_curve_temps: deque[float] = deque(maxlen=FAN_CURVE_SAMPLES)
 
     @contextmanager
     def _exclusive_lock(self) -> Iterator[None]:
@@ -526,6 +537,9 @@ class HardwareController:
                 if rearm_ec:
                     last_wd_ping = now_t
                     wd_ok = True
+                moved = self.follow_fan_curve()
+                if moved:
+                    print(moved, flush=True)
             except ControlError:
                 wd_ok = False
 
@@ -635,6 +649,23 @@ class HardwareController:
                 level = val
         return {"status": status_val, "rpm": rpm, "level": level}
 
+    def _thinkpad_fan_rpm(self) -> tuple[dict[str, int], bool]:
+        """RPM at each EC level, and whether it was measured on this model or is an estimate."""
+        model = read_text(self.root / "sys/class/dmi/id/product_version") or ""
+        measured = THINKPAD_FAN_RPM.get(model)
+        return dict(zip(THINKPAD_LEVELS, measured or THINKPAD_FAN_RPM_ESTIMATE)), measured is not None
+
+    def _thinkpad_fan_stops(self) -> list[dict[str, Any]]:
+        """The speeds the fan can hold, slowest first. percent is the share of full speed.
+        Levels that share a speed are one stop, reached through the highest of them."""
+        rpm_by_level, measured = self._thinkpad_fan_rpm()
+        level_by_rpm = {rpm: level for level, rpm in rpm_by_level.items()}
+        full_rpm = rpm_by_level["full-speed"]
+        return [
+            {"level": level, "percent": round(100 * rpm / full_rpm), "rpm": rpm if measured else None}
+            for rpm, level in sorted(level_by_rpm.items())
+        ]
+
     def get_fan_info(self) -> dict[str, Any]:
         cpu_temp, gpu_temp = self._read_temperatures()
         proc_fan = self.root / "proc/acpi/ibm/fan"
@@ -649,9 +680,12 @@ class HardwareController:
             if rpm is None and hwmon:
                 rpm = read_int(hwmon / "fan1_input")
             level = parsed["level"] or "unknown"
-            pct = thinkpad_level_to_pct(level)
-            if pct is None and pwm is not None:
-                pct = pwm_to_pct(pwm)
+            rpm_by_level, measured = self._thinkpad_fan_rpm()
+            full_rpm = rpm_by_level["full-speed"]
+            stops = self._thinkpad_fan_stops()
+            top = {mode: next(s for s in stops if s["level"] == curve[-1][0]) for mode, curve in FAN_CURVES.items()}
+            # Use the tachometer in every mode. In Auto, pwm1 only repeats the last fixed level.
+            speed = rpm if rpm is not None else rpm_by_level.get("full-speed" if level == "disengaged" else level)
             return {
                 "backend": "thinkpad",
                 "status": parsed["status"] or "unknown",
@@ -661,7 +695,9 @@ class HardwareController:
                 "quiet_level": THINKPAD_QUIET_LEVEL,
                 "pwm": pwm,
                 "pwm_enable": pwm_enable,
-                "percent": pct if pct is not None else 0,
+                "percent": min(100, round(100 * speed / full_rpm)) if speed is not None else None,
+                "max_rpm": full_rpm if measured else None,
+                "stops": stops,
                 "fan_control_enabled": fan_control_enabled,
                 "writable": fan_control_enabled,
                 "hwmon_path": str(hwmon) if hwmon else None,
@@ -672,9 +708,10 @@ class HardwareController:
                     "quiet": {
                         "label": "Quiet",
                         "level": str(THINKPAD_QUIET_LEVEL),
-                        "percent": thinkpad_level_to_pct(str(THINKPAD_QUIET_LEVEL)),
+                        "percent": round(100 * rpm_by_level[str(THINKPAD_QUIET_LEVEL)] / full_rpm),
+                        "top": top["quiet"],
                     },
-                    "auto": {"label": "Auto", "level": "auto", "percent": 57},
+                    "auto": {"label": "Auto", "level": "auto", "percent": 57, "top": top["auto"]},
                     "max": {"label": "Max", "level": "full-speed", "percent": 100},
                 },
             }
@@ -787,7 +824,7 @@ class HardwareController:
         if 12.0 <= tdp <= 18.0:
             min_w = 5
             saver_pl1, saver_pl2 = 10, 18
-            bal_pl1, bal_pl2 = 15, 30
+            bal_pl1, bal_pl2 = 21, 30
             hard_ceiling = 35
             boost_pl1 = min(hard_ceiling, max(28, int(round(base_pl1))))
             boost_pl2 = min(65, max(51, int(round(base_pl2))))
@@ -813,19 +850,19 @@ class HardwareController:
                 "saver": {
                     "label": "Saver",
                     "pl1_w": saver_pl1,
-                    "pl2_w": saver_pl2,
+                    "pl2_w": burst_limit_w(saver_pl1, saver_pl2),
                     "platform_profile": "low-power",
                 },
                 "balanced": {
                     "label": "Balanced",
                     "pl1_w": bal_pl1,
-                    "pl2_w": bal_pl2,
+                    "pl2_w": burst_limit_w(bal_pl1, bal_pl2),
                     "platform_profile": "balanced",
                 },
                 "boost": {
                     "label": "Boost",
                     "pl1_w": boost_pl1,
-                    "pl2_w": boost_pl2,
+                    "pl2_w": burst_limit_w(boost_pl1, boost_pl2),
                     "platform_profile": "performance",
                 },
             },
@@ -1105,14 +1142,14 @@ class HardwareController:
             extra_state: dict[str, Any] = {}
 
             if backend == "thinkpad":
-                level = pct_to_thinkpad_level(pct)
-                if level == 0 and (max_temp is None or max_temp >= FAN_OFF_MAX_TEMP_C):
+                stop = min(info["stops"], key=lambda s: abs(s["percent"] - pct))
+                level_str = stop["level"]
+                if level_str == "0" and (max_temp is None or max_temp >= FAN_OFF_MAX_TEMP_C):
                     temp_msg = f"CPU/GPU is {max_temp:.0f}°C" if max_temp is not None else "temperature sensor unavailable"
                     raise ControlError(
                         f"Fan Off (Level 0) is blocked when {temp_msg} (>= {int(FAN_OFF_MAX_TEMP_C)}°C safety limit)."
                     )
-                level_str = str(level)
-                snapped_pct = thinkpad_level_to_pct(level_str) or 0
+                snapped_pct = stop["percent"]
                 self._write_thinkpad_fan(level_str, arm_watchdog=True)
             elif backend == "hwmon":
                 if pct < HWMON_MIN_WARM_PCT and (max_temp is None or max_temp >= FAN_OFF_MAX_TEMP_C):
@@ -1158,7 +1195,8 @@ class HardwareController:
                 )
                 return self.get_status()
 
-            if fan_mode in ("quiet", "manual"):
+            # Full speed is already the most cooling there is; Auto could only slow the fan down.
+            if fan_mode in ("quiet", "manual") and state.get("fan_target_level") != "full-speed":
                 max_temp = self._max_temp_c(info)
                 low_fan = (
                     (backend == "thinkpad" and str(state.get("fan_target_level")) in ("0", "1"))
@@ -1202,10 +1240,49 @@ class HardwareController:
                 if window != state.get("temp_window"):
                     self._update_state_locked(temp_window=window)
 
-            if rearm_ec and backend == "thinkpad" and fan_mode in ("quiet", "max", "manual"):
+            # Auto needs the watchdog too while its curve holds the fan at full speed.
+            fixed_level = fan_mode in ("quiet", "max", "manual") or state.get("fan_target_level") == "full-speed"
+            if rearm_ec and backend == "thinkpad" and info["level"] != "auto" and fixed_level:
                 write_text(self.root / "proc/acpi/ibm/fan", f"watchdog {WATCHDOG_SECONDS}\n")
 
             return self.get_status()
+
+    def follow_fan_curve(self) -> str | None:
+        """Move Quiet or Auto along its FAN_CURVES entry. Returns a note when the level changed.
+        Only the sampler calls this; without it, both hold the first level of their curve."""
+        with self._exclusive_lock():
+            info = self.get_fan_info()
+            temp = self._max_temp_c(info)
+            if temp is None:
+                self._fan_curve_temps.clear()
+            else:
+                self._fan_curve_temps.append(temp)
+            mode = load_json(self.state_path).get("fan_mode", "auto")
+            curve = FAN_CURVES.get(mode)
+            if info["backend"] != "thinkpad" or not info["fan_control_enabled"] or curve is None:
+                return None
+            levels = [level for level, _up, _down in curve]
+            current = "full-speed" if info["level"] == "disengaged" else info["level"]
+            if current not in levels:
+                return None  # set by another tool
+            step = levels.index(current)
+            if temp is None:
+                step = 0
+                avg = None
+            elif len(self._fan_curve_temps) < FAN_CURVE_SAMPLES:
+                return None
+            else:
+                avg = sum(self._fan_curve_temps) / len(self._fan_curve_temps)
+                while step + 1 < len(curve) and avg >= curve[step + 1][1]:
+                    step += 1
+                while step > 0 and avg < curve[step][2]:
+                    step -= 1
+            level = levels[step]
+            if level == current:
+                return None
+            self._write_thinkpad_fan(level, arm_watchdog=level != "auto")
+            self._update_state_locked(fan_target_level=level)
+            return f"fan {mode}: {current} -> {level} ({'no temperature' if avg is None else f'{avg:.0f} °C average'})"
 
     def _apply_rapl_limits(self, pl1_w: int, pl2_w: int) -> str | None:
         zones = self._find_rapl_package_zones()
@@ -1362,7 +1439,7 @@ class HardwareController:
                 desired_profile = "balanced"
 
             max_pl2_w = max(watts + 5, int(info["max_pl2_w"]))
-            pl2_w = max(watts + 5, min(max_pl2_w, int(round(watts * 1.6))))
+            pl2_w = burst_limit_w(watts, max(watts + 5, min(max_pl2_w, int(round(watts * 1.6)))))
             warnings: list[str] = []
             _, t_warn = self._sync_throttled_conf(watts, pl2_w)
             if t_warn:

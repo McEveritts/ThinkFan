@@ -3,7 +3,7 @@
 
 Features:
 - Standalone desktop application ("ThinkFan") with recessed telemetry cluster
-  (live Temp, Live Draw, Fan Speed tiles + 2-minute Power/Temp/Clock Cairo sparkline)
+  (live Temp, Live Draw, Fan Speed tiles + 2-minute Power/Temp/Clock/Fan Cairo strips)
   and lifted control deck (3 presets + manual slider + step nudgers for both
   Fan Speed and CPU Power Limit).
 - Integrated top-bar StatusNotifierItem (live wattage + temperature readout and
@@ -80,7 +80,7 @@ FAN_OPTIONS = (
 
 POWER_OPTIONS = (
     ("saver", "Saver", "10W"),
-    ("balanced", "Balanced", "15W"),
+    ("balanced", "Balanced", "21W"),
     ("boost", "Boost", "28W"),
     ("manual", "Manual", "Custom"),
 )
@@ -683,12 +683,17 @@ def clamp(val: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, val))
 
 
-def pct_to_tp_level(pct: int, max_level: int = 7) -> int:
-    return round((clamp(pct, 0, 100) / 100.0) * max_level)
+def fan_stop_name(stop: dict[str, Any]) -> str:
+    """Name of a fan setting: an EC level, or a percentage on PWM fans, which have no fixed levels."""
+    level = stop.get("level")
+    if level is None:
+        return f"{stop['percent']}%"
+    return {"0": "Off", "full-speed": "Full"}.get(level, f"Lvl {level}")
 
 
-def tp_level_to_pct(level: int, max_level: int = 7) -> int:
-    return round((clamp(level, 0, max_level) / max_level) * 100)
+def fan_stop_label(stop: dict[str, Any]) -> str:
+    """The stop's speed where it was measured, otherwise its name."""
+    return f"{stop['rpm'] / 1000:.1f}k" if stop.get("rpm") else fan_stop_name(stop)
 
 
 def helper_installed() -> bool:
@@ -818,22 +823,36 @@ def _temp_tier_rgb(temp_c: float | None) -> tuple[float, float, float]:
 
 
 class TelemetryGraph(Gtk.Widget):
-    """Real-time Power (W), Temp (°C) and CPU Clock (GHz) sparkline with PL1 reference line."""
+    """Live power, temperature, CPU clock and fan speed: one strip each, on a shared timeline.
+
+    Every strip has its own scale, printed at its right edge. Power also marks the PL1 limit.
+    """
 
     POWER_RGB = (0.96, 0.62, 0.04)  # amber
+    BURST_RGB = (0.98, 0.52, 0.20)  # orange, power above PL1
     TEMP_RGB = (0.98, 0.44, 0.52)   # coral-rose
     CLOCK_RGB = (0.55, 0.49, 0.96)  # violet
+    FAN_RGB = (0.22, 0.74, 0.97)    # sky, as on the fan slider
+
+    POWER_STRIP_H = 40.0
+    STRIP_H = 26.0
+    STRIP_GAP = 8.0
+    PAD_T, PAD_L, PAD_R = 3.0, 74.0, 60.0
+    TIME_AXIS_H = 15.0
 
     def __init__(self) -> None:
         super().__init__()
-        self.set_size_request(-1, 104)
+        height = self.PAD_T + self.POWER_STRIP_H + 3 * (self.STRIP_H + self.STRIP_GAP) + self.TIME_AXIS_H
+        self.set_size_request(-1, int(height))
         self.set_hexpand(True)
         self.power_samples: deque[float | None] = deque(maxlen=HISTORY_MAX_POINTS)
         self.temp_samples: deque[float | None] = deque(maxlen=HISTORY_MAX_POINTS)
         self.clock_samples: deque[float | None] = deque(maxlen=HISTORY_MAX_POINTS)
-        self.pl1_target_w: float = 15.0
+        self.fan_samples: deque[float | None] = deque(maxlen=HISTORY_MAX_POINTS)
+        self.pl1_target_w: float = 21.0
         self.max_power_w: float = 35.0
         self.max_clock_mhz: float = 5000.0
+        self.max_fan_rpm: float = 5000.0
         self.sample_interval_s: int = POLL_OPEN_SECONDS
 
     def push(
@@ -841,19 +860,19 @@ class TelemetryGraph(Gtk.Widget):
         live_w: float | None,
         temp_c: float | None,
         clock_mhz: float | None,
+        fan_rpm: float | None,
         *,
-        pl1_w: float | None,
-        max_w: float,
         max_clock_mhz: float | None,
+        max_fan_rpm: float | None,
     ) -> None:
         self.power_samples.append(live_w)
         self.temp_samples.append(temp_c)
         self.clock_samples.append(clock_mhz)
+        self.fan_samples.append(fan_rpm)
         if max_clock_mhz:
             self.max_clock_mhz = float(max_clock_mhz)
-        if pl1_w is not None:
-            self.pl1_target_w = float(pl1_w)
-        self.max_power_w = max(20.0, float(max_w))
+        if max_fan_rpm:
+            self.max_fan_rpm = float(max_fan_rpm)
         self.queue_draw()
 
     def set_target(self, pl1_w: float, max_w: float) -> None:
@@ -939,199 +958,170 @@ class TelemetryGraph(Gtk.Widget):
         cr.close_path()
 
     def _render_cairo(self, cr: cairo.Context, width: int, height: int) -> None:
-        pad_l, pad_r, pad_t, pad_b = 6.0, 58.0, 22.0, 6.0
-        plot_w = max(10.0, width - pad_l - pad_r)
-        plot_h = max(10.0, height - pad_t - pad_b)
-        bottom_y = pad_t + plot_h
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        plot_w = max(10.0, width - self.PAD_L - self.PAD_R)
 
-        # Subtle oscilloscope grid (snapped to 0.5px)
-        cr.set_line_width(1.0)
-        for frac in (0.0, 0.5, 1.0):
-            y = round(pad_t + plot_h * frac) + 0.5
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.055)
-            cr.move_to(pad_l, y)
-            cr.line_to(pad_l + plot_w, y)
-            cr.stroke()
-        for frac in (0.25, 0.5, 0.75):
-            x = round(pad_l + plot_w * frac) + 0.5
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.032)
-            cr.move_to(x, pad_t)
-            cr.line_to(x, bottom_y)
-            cr.stroke()
+        def peak(samples: deque[float | None], top: float) -> float:
+            return max([top, *(float(v) for v in samples if v is not None)])
 
-        # Dynamic power scaling + PL1 reference dashed line
-        observed_p = [float(p) for p in self.power_samples if p is not None]
-        max_w = max(self.max_power_w, self.pl1_target_w + 2.0, (max(observed_p) * 1.08) if observed_p else 0.0)
-        max_w = float(int(math.ceil(max_w / 5.0) * 5))
-        pl1_frac = max(0.0, min(1.0, self.pl1_target_w / max_w))
-        pl1_y = round(bottom_y - pl1_frac * plot_h) + 0.5
-
-        cr.save()
-        cr.set_dash([4.0, 3.0])
-        cr.set_line_width(1.1)
-        cr.set_source_rgba(0.95, 0.96, 0.99, 0.30)
-        cr.move_to(pad_l, pl1_y)
-        cr.line_to(pad_l + plot_w, pl1_y)
-        cr.stroke()
-        cr.restore()
-
-        # Build right-aligned coordinate series
-        count = len(self.power_samples)
-        latest_pwr = next((float(v) for v in reversed(self.power_samples) if v is not None), None)
-        latest_tmp = next((float(v) for v in reversed(self.temp_samples) if v is not None), None)
-        latest_clk = next((float(v) for v in reversed(self.clock_samples) if v is not None), None)
-
-        if count > 0:
-            step_x = plot_w / max(1, HISTORY_MAX_POINTS - 1)
-            start_slot = HISTORY_MAX_POINTS - count
-
-            def points(samples: deque[float | None], lo: float, hi: float) -> list[tuple[float, float]]:
-                return [
-                    (
-                        pad_l + (start_slot + idx) * step_x,
-                        bottom_y - max(0.0, min(1.0, (float(val) - lo) / (hi - lo))) * plot_h,
-                    )
-                    for idx, val in enumerate(samples)
-                    if val is not None
+        coldest = min([35.0, *(float(v) for v in self.temp_samples if v is not None)])
+        max_w = peak(self.power_samples, max(self.max_power_w, self.pl1_target_w))
+        max_mhz = peak(self.clock_samples, self.max_clock_mhz)
+        max_rpm = peak(self.fan_samples, self.max_fan_rpm)
+        strips = (
+            ("Power", self.power_samples, 0.0, max_w, self.POWER_RGB, lambda v: f"{v:.1f} W", ""),
+            ("Temp", self.temp_samples, coldest, 100.0, self.TEMP_RGB, lambda v: f"{v:.0f} °C", f"{coldest:.0f}–100 °C"),
+            (
+                "Clock", self.clock_samples, 0.0, max_mhz, self.CLOCK_RGB,
+                lambda v: f"{v / 1000:.2f} GHz", f"0–{max_mhz / 1000:.1f} GHz",
+            ),
+            ("Fan", self.fan_samples, 0.0, max_rpm, self.FAN_RGB, lambda v: f"{v:,.0f} RPM", f"0–{max_rpm:,.0f}"),
+        )
+        top = self.PAD_T
+        for name, samples, lo, hi, rgb, fmt, scale_text in strips:
+            is_power = samples is self.power_samples
+            strip_h = self.POWER_STRIP_H if is_power else self.STRIP_H
+            self._draw_strip(cr, top, strip_h, plot_w, samples, lo, hi, rgb, pl1=self.pl1_target_w if is_power else None)
+            self._draw_strip_name(cr, top + strip_h * 0.5, name, samples, rgb, fmt)
+            scale_labels = [(scale_text, top + strip_h * 0.5)]
+            if is_power:
+                tag_y = top + max(4.5, min(strip_h - 4.5, strip_h * (1.0 - self.pl1_target_w / hi)))
+                self._draw_pl1_tag(cr, tag_y, self.PAD_L + plot_w)
+                # The tag takes the place of a scale end it would cover.
+                scale_labels = [
+                    (text, y) for text, y in ((f"{hi:.0f} W", top + 1.0), ("0", top + strip_h - 1.0)) if abs(y - tag_y) > 11.0
                 ]
+            cr.set_font_size(9.0)
+            cr.set_source_rgba(0.68, 0.73, 0.81, 0.92)
+            for text, y in scale_labels:
+                cr.move_to(self.PAD_L + plot_w + 9.0, y + 3.3)
+                cr.show_text(text)
+            top += strip_h + self.STRIP_GAP
 
-            pwr_pts = points(self.power_samples, 0.0, max_w)
-            # Drawn in this order, each on its own full-height scale; temp stays on top of clock.
-            line_series = (
-                (points(self.clock_samples, 0.0, self.max_clock_mhz), self.CLOCK_RGB),
-                (points(self.temp_samples, 35.0, 100.0), self.TEMP_RGB),
-            )
+        # Shared time axis. The plot always spans the full window; new samples enter at the right.
+        span_s = (HISTORY_MAX_POINTS * self.sample_interval_s) // 60
+        axis_y = top - self.STRIP_GAP + self.TIME_AXIS_H - 3.0
+        cr.set_font_size(9.0)
+        cr.set_source_rgba(0.68, 0.73, 0.81, 0.92)
+        cr.move_to(self.PAD_L, axis_y)
+        cr.show_text(f"{span_s} min ago")
+        cr.move_to(self.PAD_L + plot_w - cr.text_extents("now").x_advance, axis_y)
+        cr.show_text("now")
 
+    def _draw_strip(
+        self,
+        cr: cairo.Context,
+        top: float,
+        strip_h: float,
+        plot_w: float,
+        samples: deque[float | None],
+        lo: float,
+        hi: float,
+        rgb: tuple[float, float, float],
+        *,
+        pl1: float | None,
+    ) -> None:
+        left, bottom = self.PAD_L, top + strip_h
+
+        def y_at(val: float) -> float:
+            return bottom - max(0.0, min(1.0, (val - lo) / (hi - lo))) * strip_h
+
+        cr.set_line_width(1.0)
+        for y, alpha in ((top, 0.045), (bottom, 0.10)):
+            cr.set_source_rgba(1.0, 1.0, 1.0, alpha)
+            cr.move_to(left, round(y) + 0.5)
+            cr.line_to(left + plot_w, round(y) + 0.5)
+            cr.stroke()
+
+        if pl1 is not None:
             cr.save()
-            cr.rectangle(pad_l - 1, pad_t - 4, plot_w + 6, plot_h + 6)
-            cr.clip()
-
-            use_left_fade = count < HISTORY_MAX_POINTS and len(pwr_pts) >= 2
-            if use_left_fade:
-                cr.push_group()
-
-            # 1. Power (W) — Amber curve with soft vertical fill
-            if pwr_pts:
-                if len(pwr_pts) >= 2:
-                    min_py = min(y for _, y in pwr_pts)
-                    self._trace_monotone(cr, pwr_pts)
-                    cr.line_to(pwr_pts[-1][0], bottom_y)
-                    cr.line_to(pwr_pts[0][0], bottom_y)
-                    cr.close_path()
-                    p_grad = cairo.LinearGradient(0, min_py, 0, bottom_y)
-                    p_grad.add_color_stop_rgba(0.0, 0.96, 0.62, 0.04, 0.24)
-                    p_grad.add_color_stop_rgba(1.0, 0.96, 0.62, 0.04, 0.0)
-                    cr.set_source(p_grad)
-                    cr.fill()
-
-                    self._trace_monotone(cr, pwr_pts)
-                    cr.set_source_rgba(0.96, 0.62, 0.04, 0.96)
-                    cr.set_line_width(1.9)
-                    cr.set_line_join(cairo.LINE_JOIN_ROUND)
-                    cr.set_line_cap(cairo.LINE_CAP_ROUND)
-                    cr.stroke()
-
-                    # Highlight over-PL1 burst segments in warm orange
-                    cr.save()
-                    cr.rectangle(pad_l, pad_t - 2, plot_w + 2, max(0.0, pl1_y - (pad_t - 2)))
-                    cr.clip()
-                    self._trace_monotone(cr, pwr_pts)
-                    cr.set_source_rgba(0.98, 0.52, 0.20, 1.0)
-                    cr.set_line_width(2.1)
-                    cr.stroke()
-                    cr.restore()
-
-            # 2. Clock (GHz) and Temp (°C) — unfilled lines, distinct from amber power & cyan fan in all states
-            for pts, rgb in line_series:
-                if len(pts) >= 2:
-                    self._trace_monotone(cr, pts)
-                    cr.set_source_rgba(*rgb, 0.94)
-                    cr.set_line_width(1.75)
-                    cr.set_line_join(cairo.LINE_JOIN_ROUND)
-                    cr.set_line_cap(cairo.LINE_CAP_ROUND)
-                    cr.stroke()
-
-            if use_left_fade:
-                pat = cr.pop_group()
-                fade_x0 = pwr_pts[0][0]
-                mask = cairo.LinearGradient(fade_x0, 0, fade_x0 + 24.0, 0)
-                mask.add_color_stop_rgba(0.0, 0, 0, 0, 0.0)
-                mask.add_color_stop_rgba(1.0, 0, 0, 0, 1.0)
-                cr.set_source(pat)
-                cr.mask(mask)
-
+            cr.set_dash([4.0, 3.0])
+            cr.set_line_width(1.1)
+            cr.set_source_rgba(0.95, 0.96, 0.99, 0.34)
+            cr.move_to(left, round(y_at(pl1)) + 0.5)
+            cr.line_to(left + plot_w, round(y_at(pl1)) + 0.5)
+            cr.stroke()
             cr.restore()
 
-            # Glowing end dots (drawn unclipped on plot right edge)
-            for pts, rgb in line_series:
-                if pts:
-                    ex, ey = pts[-1]
-                    cr.set_source_rgba(*rgb, 0.28)
-                    cr.arc(ex, ey, 4.6, 0, math.tau)
-                    cr.fill()
-                    cr.set_source_rgba(*rgb, 1.0)
-                    cr.arc(ex, ey, 2.3, 0, math.tau)
-                    cr.fill()
-
-            if pwr_pts:
-                px, py = pwr_pts[-1]
-                pr, pg, pb = (0.98, 0.52, 0.20) if (latest_pwr or 0) > self.pl1_target_w + 1.0 else self.POWER_RGB
-                cr.set_source_rgba(pr, pg, pb, 0.30)
-                cr.arc(px, py, 4.8, 0, math.tau)
+        step_x = plot_w / max(1, HISTORY_MAX_POINTS - 1)
+        first_slot = HISTORY_MAX_POINTS - len(samples)
+        pts = [
+            (left + (first_slot + idx) * step_x, y_at(float(val)))
+            for idx, val in enumerate(samples)
+            if val is not None
+        ]
+        if not pts:
+            return
+        if len(pts) >= 2:
+            if lo == 0:  # a filled area only means something from zero
+                self._trace_monotone(cr, pts)
+                cr.line_to(pts[-1][0], bottom)
+                cr.line_to(pts[0][0], bottom)
+                cr.close_path()
+                fill = cairo.LinearGradient(0, top, 0, bottom)
+                fill.add_color_stop_rgba(0.0, *rgb, 0.22)
+                fill.add_color_stop_rgba(1.0, *rgb, 0.02)
+                cr.set_source(fill)
                 cr.fill()
-                cr.set_source_rgba(pr, pg, pb, 1.0)
-                cr.arc(px, py, 2.4, 0, math.tau)
-                cr.fill()
 
-        # Right-edge axis labels (9px clear of plot end dots, collision-proof)
-        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(9.5)
-        axis_x = pad_l + plot_w + 9.0
-        pl1_text = f"PL1 {int(round(self.pl1_target_w))}W"
-        pl1_ext = cr.text_extents(pl1_text)
-        pill_h = 15.0
-        pill_w = min(pad_r - 10.0, pl1_ext.width + 8.0)
-        pill_y = max(pad_t - 4.0, min(bottom_y - pill_h + 2.0, pl1_y - pill_h * 0.5))
+            self._trace_monotone(cr, pts)
+            cr.set_source_rgba(*rgb, 0.96)
+            cr.set_line_width(1.75)
+            cr.stroke()
 
-        # Suppress top max-W label whenever PL1 pill is close to avoid any collision
-        if pill_y > pad_t + 11.0:
-            cr.set_source_rgba(0.68, 0.73, 0.81, 0.92)
-            cr.move_to(axis_x, pad_t + 3.5)
-            cr.show_text(f"{int(round(max_w))}W")
+            if pl1 is not None:
+                # Power above the PL1 limit is a burst.
+                cr.save()
+                cr.rectangle(left, top - 2, plot_w + 2, max(0.0, y_at(pl1) - top + 2))
+                cr.clip()
+                self._trace_monotone(cr, pts)
+                cr.set_source_rgba(*self.BURST_RGB, 1.0)
+                cr.set_line_width(2.1)
+                cr.stroke()
+                cr.restore()
 
-        self._rounded_rect(cr, axis_x - 2.0, pill_y, pill_w, pill_h, 4.0)
-        cr.set_source_rgba(0.96, 0.62, 0.04, 0.16)
+        end_x, end_y = pts[-1]
+        for radius, alpha in ((4.4, 0.28), (2.3, 1.0)):
+            cr.set_source_rgba(*rgb, alpha)
+            cr.arc(end_x, end_y, radius, 0, math.tau)
+            cr.fill()
+
+    @staticmethod
+    def _draw_strip_name(
+        cr: cairo.Context,
+        mid: float,
+        name: str,
+        samples: deque[float | None],
+        rgb: tuple[float, float, float],
+        fmt: Callable[[float], str],
+    ) -> None:
+        latest = next((float(v) for v in reversed(samples) if v is not None), None)
+        cr.set_source_rgba(*rgb, 1.0)
+        cr.arc(5.0, mid - 6.5, 2.8, 0, math.tau)
+        cr.fill()
+        cr.set_font_size(9.0)
+        cr.set_source_rgba(0.68, 0.73, 0.81, 0.92)
+        cr.move_to(11.5, mid - 3.3)
+        cr.show_text(name)
+        cr.set_font_size(10.5)
+        cr.set_source_rgba(0.93, 0.95, 0.98, 0.96)
+        cr.move_to(2.0, mid + 9.5)
+        cr.show_text(fmt(latest) if latest is not None else "—")
+
+    def _draw_pl1_tag(self, cr: cairo.Context, mid: float, plot_right: float) -> None:
+        cr.set_font_size(9.0)
+        text = f"PL1 {self.pl1_target_w:.0f} W"
+        self._rounded_rect(cr, plot_right + 6.0, mid - 7.0, cr.text_extents(text).x_advance + 6.0, 14.0, 4.0)
+        cr.set_source_rgba(*self.POWER_RGB, 0.16)
         cr.fill_preserve()
-        cr.set_source_rgba(0.96, 0.62, 0.04, 0.45)
+        cr.set_source_rgba(*self.POWER_RGB, 0.45)
         cr.set_line_width(0.9)
         cr.stroke()
         cr.set_source_rgba(0.99, 0.83, 0.35, 0.96)
-        cr.move_to(axis_x + 2.0, pill_y + 10.8)
-        cr.show_text(pl1_text)
-
-        # Top legend (measured dynamically with text_extents, AA contrast)
-        cr.set_font_size(9.8)
-        pwr_legend = f"Power {latest_pwr:.1f}W" if latest_pwr is not None else "Power (W)"
-        tmp_legend = f"Temp {round(latest_tmp)}°C" if latest_tmp is not None else "Temp (°C)"
-        clk_legend = f"Clock {latest_clk / 1000.0:.2f}GHz" if latest_clk is not None else "Clock (GHz)"
-
-        x_cur = pad_l + 4.0
-        for text, rgb in ((pwr_legend, self.POWER_RGB), (tmp_legend, self.TEMP_RGB), (clk_legend, self.CLOCK_RGB)):
-            cr.set_source_rgba(*rgb, 0.98)
-            cr.arc(x_cur, 9.0, 2.8, 0, math.tau)
-            cr.fill()
-            x_cur += 6.5
-            cr.set_source_rgba(0.84, 0.87, 0.92, 0.94)
-            cr.move_to(x_cur, 12.2)
-            cr.show_text(text)
-            x_cur += cr.text_extents(text).x_advance + 14.0
-
-        secs = min(HISTORY_MAX_POINTS * self.sample_interval_s, max(self.sample_interval_s, count * self.sample_interval_s))
-        span_text = "2m live" if count >= HISTORY_MAX_POINTS else f"{secs}s live"
-        span_ext = cr.text_extents(span_text)
-        cr.set_source_rgba(0.68, 0.73, 0.81, 0.92)
-        cr.move_to(pad_l + plot_w - span_ext.width, 12.2)
-        cr.show_text(span_text)
+        cr.move_to(plot_right + 9.0, mid + 3.3)
+        cr.show_text(text)
 
 
 class TrayService:
@@ -1669,7 +1659,7 @@ class ThinkFanWindow(Adw.ApplicationWindow):
         slider_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         btn_dec = self._make_step_button("list-remove-symbolic", "Decrease manual fan speed", lambda: self.app_ref.nudge_fan(-1))
 
-        self.fan_adj = Gtk.Adjustment(value=57, lower=0, upper=100, step_increment=14, page_increment=14)
+        self.fan_adj = Gtk.Adjustment(value=57, lower=0, upper=100, step_increment=5, page_increment=14)
         self.fan_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.fan_adj, hexpand=True)
         self.fan_scale.set_draw_value(False)
         self.fan_scale.add_css_class("tf-scale")
@@ -1708,7 +1698,7 @@ class ThinkFanWindow(Adw.ApplicationWindow):
 
         heading = Gtk.Label(label="CPU Power Limit", xalign=0.0, hexpand=True, valign=Gtk.Align.CENTER)
         heading.add_css_class("tf-card-title")
-        self.power_pill = Gtk.Label(label="Balanced · 15W", valign=Gtk.Align.CENTER)
+        self.power_pill = Gtk.Label(label="Balanced · 21W", valign=Gtk.Align.CENTER)
         self.power_pill.add_css_class("tf-card-pill")
 
         top.append(icon_pill)
@@ -1772,20 +1762,16 @@ class ThinkFanWindow(Adw.ApplicationWindow):
         return row
 
     def update_marks(
-        self, is_tp: bool, max_level: int, min_w: int, max_w: int, preset_watts: tuple[int, int, int]
+        self, fan_stops: list[dict[str, Any]], min_w: int, max_w: int, preset_watts: tuple[int, int, int]
     ) -> None:
-        fan_key = f"{is_tp}:{max_level}"
+        fan_key = repr(fan_stops)
         if fan_key != self._fan_marks_key:
             self._fan_marks_key = fan_key
             self.fan_scale.clear_marks()
-            if is_tp:
-                self.fan_adj.set_step_increment(100.0 / max_level)
-                labeled = {0: "Off", 2: "Lvl 2", 4: "Lvl 4", max_level: "High"}
-                for lvl in range(max_level + 1):
-                    pos = (lvl * 100.0) / max_level
-                    self.fan_scale.add_mark(pos, Gtk.PositionType.BOTTOM, labeled.get(lvl))
+            if fan_stops:
+                for stop in fan_stops:
+                    self.fan_scale.add_mark(stop["percent"], Gtk.PositionType.BOTTOM, fan_stop_label(stop))
             else:
-                self.fan_adj.set_step_increment(5)
                 for pct, lbl in ((0, "0%"), (25, None), (50, "50%"), (75, None), (100, "100%")):
                     self.fan_scale.add_mark(pct, Gtk.PositionType.BOTTOM, lbl)
 
@@ -1807,15 +1793,23 @@ class ThinkFanWindow(Adw.ApplicationWindow):
                 self.power_scale.add_mark(w, Gtk.PositionType.BOTTOM, lbl or None)
 
 
-def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, float, float]]]:
+def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, float, float, float]]]:
+    fan_stops = [
+        {"level": "0", "percent": 0, "rpm": 0},
+        {"level": "2", "percent": 41, "rpm": 3020},
+        {"level": "3", "percent": 53, "rpm": 3870},
+        {"level": "5", "percent": 64, "rpm": 4640},
+        {"level": "7", "percent": 72, "rpm": 5270},
+        {"level": "full-speed", "percent": 100, "rpm": 7300},
+    ]
     base_presets_fan = {
-        "quiet": {"label": "Quiet", "level": "2", "percent": 29},
-        "auto": {"label": "Auto", "level": "auto", "percent": 57},
+        "quiet": {"label": "Quiet", "level": "2", "percent": 41, "top": fan_stops[3]},
+        "auto": {"label": "Auto", "level": "auto", "percent": 57, "top": fan_stops[5]},
         "max": {"label": "Max", "level": "full-speed", "percent": 100},
     }
     base_presets_pwr = {
-        "saver": {"label": "Saver", "pl1_w": 10, "pl2_w": 18, "platform_profile": "low-power"},
-        "balanced": {"label": "Balanced", "pl1_w": 15, "pl2_w": 30, "platform_profile": "balanced"},
+        "saver": {"label": "Saver", "pl1_w": 10, "pl2_w": 10, "platform_profile": "low-power"},
+        "balanced": {"label": "Balanced", "pl1_w": 21, "pl2_w": 30, "platform_profile": "balanced"},
         "boost": {"label": "Boost", "pl1_w": 28, "pl2_w": 51, "platform_profile": "performance"},
     }
     if mode == "manual":
@@ -1824,9 +1818,10 @@ def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, flo
                 18.5 + 3.4 * math.sin(i * 0.22) + (i * 0.04),
                 68.5 + 4.8 * math.sin(i * 0.16 + 0.5),
                 3350.0 + 330.0 * math.sin(i * 0.22 + 0.3) + i * 3.0,
+                4640.0 + 10.0 * math.sin(i * 0.9),
             )
             for i in range(59)
-        ] + [(21.8, 73.0, 3620.0)]
+        ] + [(21.8, 73.0, 3620.0, 4640.0)]
         status = {
             "ok": True,
             "sampler_watchdog": True,
@@ -1834,11 +1829,13 @@ def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, flo
             "fan": {
                 "backend": "thinkpad",
                 "status": "enabled",
-                "rpm": 4120,
-                "level": "4",
+                "rpm": 4640,
+                "level": "5",
                 "max_level": 7,
                 "quiet_level": 2,
-                "percent": 57,
+                "percent": 64,
+                "max_rpm": 7300,
+                "stops": fan_stops,
                 "fan_control_enabled": True,
                 "writable": True,
                 "temp_c": 73.0,
@@ -1865,7 +1862,7 @@ def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, flo
             },
             "state": {
                 "fan_mode": "manual",
-                "fan_manual_pct": 57,
+                "fan_manual_pct": 64,
                 "power_mode": "manual",
                 "power_manual_w": 22,
             },
@@ -1878,9 +1875,10 @@ def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, flo
                 21.5 + 9.5 * (1.0 - math.exp(-i / 14.0)) + 1.4 * math.sin(i * 0.35),
                 74.0 + 20.0 * (1.0 - math.exp(-i / 18.0)),
                 4300.0 - 640.0 * (1.0 - math.exp(-i / 20.0)) + 45.0 * math.sin(i * 0.5),
+                7240.0 - 1940.0 * math.exp(-i / 9.0),
             )
             for i in range(59)
-        ] + [(31.4, 94.0, 3640.0)]
+        ] + [(31.4, 94.0, 3640.0, 7240.0)]
         status = {
             "ok": True,
             "sampler_watchdog": True,
@@ -1888,11 +1886,13 @@ def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, flo
             "fan": {
                 "backend": "thinkpad",
                 "status": "enabled",
-                "rpm": 6890,
+                "rpm": 7240,
                 "level": "full-speed",
                 "max_level": 7,
                 "quiet_level": 2,
-                "percent": 100,
+                "percent": 99,
+                "max_rpm": 7300,
+                "stops": fan_stops,
                 "fan_control_enabled": True,
                 "writable": True,
                 "temp_c": 94.0,
@@ -1929,16 +1929,17 @@ def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, flo
     # Default: balanced
     history = [
         (
-            24.5 - 9.7 * (1.0 - math.exp(-i / 12.0)) + 0.9 * math.sin(i * 0.32),
+            30.1 - 9.7 * (1.0 - math.exp(-i / 12.0)) + 0.9 * math.sin(i * 0.32),
             78.5 - 10.5 * (1.0 - math.exp(-i / 14.0)),
-            4150.0 - 1080.0 * (1.0 - math.exp(-i / 12.0)) + 90.0 * math.sin(i * 0.32),
+            4250.0 - 770.0 * (1.0 - math.exp(-i / 12.0)) + 90.0 * math.sin(i * 0.32),
+            3480.0 + 1160.0 * math.exp(-i / 16.0),
         )
         for i in range(59)
-    ] + [(14.8, 68.0, 3080.0)]
+    ] + [(20.4, 68.0, 3480.0, 3480.0)]
     status = {
         "ok": True,
         "sampler_watchdog": True,
-        "cpu": {"clock_mhz": 3080, "max_clock_mhz": 4900},
+        "cpu": {"clock_mhz": 3480, "max_clock_mhz": 4900},
         "fan": {
             "backend": "thinkpad",
             "status": "enabled",
@@ -1946,7 +1947,9 @@ def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, flo
             "level": "auto",
             "max_level": 7,
             "quiet_level": 2,
-            "percent": 49,
+            "percent": 48,
+            "max_rpm": 7300,
+            "stops": fan_stops,
             "fan_control_enabled": True,
             "writable": True,
             "temp_c": 68.0,
@@ -1955,9 +1958,9 @@ def build_demo_fixture(mode: str) -> tuple[dict[str, Any], list[tuple[float, flo
         },
         "power": {
             "backend": "intel-rapl",
-            "pl1_w": 15.0,
+            "pl1_w": 21.0,
             "pl2_w": 30.0,
-            "live_w": 14.8,
+            "live_w": 20.4,
             "live_source": "intel-rapl:0",
             "live_scope": "cpu",
             "nominal_tdp_w": 15.0,
@@ -2012,6 +2015,7 @@ class ThinkFanApp(Adw.Application):
         self._synced = False
         self._updating_ui = False
         self._fan_dragging = False
+        self._fan_step_from = 0.0
         self._power_dragging = False
         self._activation_token: str | None = None
         self._quitting = False
@@ -2067,14 +2071,11 @@ class ThinkFanApp(Adw.Application):
             self._sync_fan_mode(force=True)
             self._sync_power_mode(force=True)
             self._synced = True
-            for live_w, temp_c, clock_mhz in history:
+            for sample in history:
                 self.window.graph.push(
-                    live_w,
-                    temp_c,
-                    clock_mhz,
-                    pl1_w=status["power"]["pl1_w"],
-                    max_w=status["power"]["max_w"],
+                    *sample,
                     max_clock_mhz=status["cpu"]["max_clock_mhz"],
+                    max_fan_rpm=status["fan"]["max_rpm"],
                 )
             if self._screenshot_path:
                 self.window.root_box.set_can_target(False)
@@ -2308,17 +2309,38 @@ class ThinkFanApp(Adw.Application):
                 live_w,
                 fan.get("temp_c"),
                 cpu.get("clock_mhz"),
-                pl1_w=pwr.get("pl1_w"),
-                max_w=pwr.get("max_w", 35),
+                fan.get("rpm"),
                 max_clock_mhz=cpu.get("max_clock_mhz"),
+                max_fan_rpm=fan.get("max_rpm"),
             )
         self._render()
 
     def _is_thinkpad(self) -> bool:
         return (self.status or {}).get("fan", {}).get("backend", "thinkpad") == "thinkpad"
 
-    def _fan_max_level(self) -> int:
-        return int((self.status or {}).get("fan", {}).get("max_level", 7))
+    def _fan_stops(self) -> list[dict[str, Any]]:
+        """The fixed speeds the fan can hold, slowest first. Empty for PWM fans, which take any percentage."""
+        return (self.status or {}).get("fan", {}).get("stops") or []
+
+    def _fan_stop(self, pct: float) -> dict[str, Any]:
+        """The setting a slider position selects: the nearest fixed speed, or pct itself on PWM fans."""
+        stops = self._fan_stops()
+        if not stops:
+            return {"percent": round(pct)}
+        return min(stops, key=lambda s: abs(s["percent"] - pct))
+
+    def _fan_stop_beside(self, pct: float, delta: int) -> dict[str, Any]:
+        stops = self._fan_stops()
+        return stops[clamp(stops.index(self._fan_stop(pct)) + delta, 0, len(stops) - 1)]
+
+    def _fan_slider_pct(self) -> float:
+        """Where the slider belongs: the live speed in Quiet and Auto, otherwise the selected setting."""
+        if self.fan_mode == "manual":
+            return float(self._fan_stop(self.fan_manual_pct)["percent"])
+        live = (self.status or {}).get("fan", {}).get("percent")
+        if self.fan_mode in ("quiet", "auto") and isinstance(live, (int, float)):
+            return float(live)
+        return float(self._fan_preset_pct(self.fan_mode))
 
     def _power_bounds(self) -> tuple[int, int, float]:
         pwr = (self.status or {}).get("power", {})
@@ -2331,13 +2353,18 @@ class ThinkFanApp(Adw.Application):
         presets = (self.status or {}).get("power", {}).get("presets", {})
         if mode in presets and isinstance(presets[mode].get("pl1_w"), (int, float)):
             return int(round(presets[mode]["pl1_w"]))
-        return {"saver": 10, "balanced": 15, "boost": 28}.get(mode, 15)
+        return {"saver": 10, "balanced": 21, "boost": 28}.get(mode, 15)
+
+    def _fan_preset_range(self, mode: str, fallback: str) -> str:
+        """The highest speed Quiet or Auto goes to by itself, as shown on its button."""
+        top = (self.status or {}).get("fan", {}).get("presets", {}).get(mode, {}).get("top")
+        return f"≤ {fan_stop_label(top)}" if top else fallback
 
     def _fan_preset_pct(self, mode: str) -> int:
         presets = (self.status or {}).get("fan", {}).get("presets", {})
         if mode in presets and isinstance(presets[mode].get("percent"), (int, float)):
             return int(round(presets[mode]["percent"]))
-        return {"quiet": 29, "auto": 57, "max": 100}.get(mode, 57)
+        return {"quiet": 41, "auto": 57, "max": 100}.get(mode, 57)
 
     def _sync_fan_mode(self, *, force: bool) -> None:
         if not self.status:
@@ -2566,20 +2593,11 @@ class ThinkFanApp(Adw.Application):
     def nudge_fan(self, delta: int) -> None:
         if self._screenshot_path:
             return
-        fan = (self.status or {}).get("fan", {})
-        if self._is_thinkpad():
-            max_lvl = self._fan_max_level()
-            if self.fan_mode == "manual":
-                base_pct = self.fan_manual_pct
-            elif self.fan_mode == "auto" and isinstance(fan.get("percent"), (int, float)):
-                base_pct = int(fan["percent"])
-            else:
-                base_pct = self._fan_preset_pct(self.fan_mode)
-            cur = pct_to_tp_level(base_pct, max_lvl)
-            self.fan_manual_pct = tp_level_to_pct(clamp(cur + delta, 0, max_lvl), max_lvl)
+        base_pct = self._fan_slider_pct()
+        if self._fan_stops():
+            self.fan_manual_pct = self._fan_stop_beside(base_pct, delta)["percent"]
         else:
-            base_pct = self.fan_manual_pct if self.fan_mode == "manual" else int(fan.get("percent") or 50)
-            self.fan_manual_pct = clamp(base_pct + delta * 5, 0, 100)
+            self.fan_manual_pct = clamp(round(base_pct) + delta * 5, 0, 100)
         self.select_fan_mode("manual")
 
     def on_fan_drag_begin(self) -> None:
@@ -2594,11 +2612,16 @@ class ThinkFanApp(Adw.Application):
         if self._updating_ui or self._screenshot_path:
             return
         raw = clamp(round(value), 0, 100)
-        self.fan_manual_pct = (
-            tp_level_to_pct(pct_to_tp_level(raw, self._fan_max_level()), self._fan_max_level())
-            if self._is_thinkpad()
-            else raw
-        )
+        stop = self._fan_stop(raw)
+        if not self._fan_dragging:
+            if not self._fan_debounce_id:
+                self._fan_step_from = self._fan_slider_pct()
+            # Arrow keys and scrolling move less than the gap between two speeds. Go to the next
+            # speed in that direction, so the slider can't snap back to where it started.
+            start = self._fan_step_from
+            if self._fan_stops() and raw != round(start) and stop == self._fan_stop(start):
+                stop = self._fan_stop_beside(start, 1 if raw > start else -1)
+        self.fan_manual_pct = stop["percent"]
         self.fan_mode = "manual"
         # Never call set_value re-entrantly inside value-changed (allows smooth scroll/key stepping).
         self._render_window(update_fan_slider=False)
@@ -2705,13 +2728,9 @@ class ThinkFanApp(Adw.Application):
         rpm = f"{fan['rpm']} RPM" if fan.get("rpm") is not None else "-- RPM"
         pl1 = f"{round(pwr['pl1_w'])}W" if pwr.get("pl1_w") is not None else "--W"
         is_tp = self._is_thinkpad()
-        max_lvl = self._fan_max_level()
-        manual_fan_text = (
-            f"Fan: Manual (Lvl {pct_to_tp_level(self.fan_manual_pct, max_lvl)})"
-            if is_tp
-            else f"Fan: Manual ({self.fan_manual_pct}%)"
-        )
-        quiet_label = f"Fan: Quiet (Lvl {fan.get('quiet_level', 2)})" if is_tp else "Fan: Quiet (30%)"
+        manual_fan_text = f"Fan: Manual ({fan_stop_name(self._fan_stop(self.fan_manual_pct))})"
+        quiet_label = f"Fan: Quiet ({self._fan_preset_range('quiet', '30%')})"
+        auto_label = f"Fan: Auto ({self._fan_preset_range('auto', 'EC')})"
         max_label = "Fan: Max (Full)" if is_tp else "Fan: Max (100%)"
 
         def sep(item_id: int) -> tuple[int, dict[str, GLib.Variant], None]:
@@ -2753,7 +2772,7 @@ class ThinkFanApp(Adw.Application):
             ),
             sep(3),
             radio(10, quiet_label, self.fan_mode == "quiet", lambda: self.select_fan_mode("quiet")),
-            radio(11, "Fan: Auto (EC)", self.fan_mode == "auto", lambda: self.select_fan_mode("auto")),
+            radio(11, auto_label, self.fan_mode == "auto", lambda: self.select_fan_mode("auto")),
             radio(12, max_label, self.fan_mode == "max", lambda: self.select_fan_mode("max")),
             radio(13, f"{manual_fan_text}…", self.fan_mode == "manual", self.show_window),
             sep(14),
@@ -2796,7 +2815,8 @@ class ThinkFanApp(Adw.Application):
         fan = (self.status or {}).get("fan", {})
         pwr = (self.status or {}).get("power", {})
         is_tp = self._is_thinkpad()
-        max_lvl = self._fan_max_level()
+        stop = self._fan_stop(self.fan_manual_pct)
+        stop_name = fan_stop_name(stop)
         min_w, max_w, tdp = self._power_bounds()
         saver_w = self._power_preset_w("saver")
         bal_w = self._power_preset_w("balanced")
@@ -2805,7 +2825,7 @@ class ThinkFanApp(Adw.Application):
         # Always guard adjustment bound updates so GTK clamping cannot fire value-changed.
         self._updating_ui = True
         try:
-            win.update_marks(is_tp, max_lvl, min_w, max_w, (saver_w, bal_w, boost_w))
+            win.update_marks(self._fan_stops(), min_w, max_w, (saver_w, bal_w, boost_w))
         finally:
             self._updating_ui = False
 
@@ -2892,17 +2912,17 @@ class ThinkFanApp(Adw.Application):
         self._set_exclusive_class(win.fan_badge, ("tf-badge-cyan",), "tf-badge-cyan")
         if self.fan_mode == "auto":
             win.fan_badge.set_label("Auto")
-            win.fan_sub.set_label(f"EC controlled · {fan_pct}%")
+            boosted = fan.get("level") in ("full-speed", "disengaged")
+            win.fan_sub.set_label("Hot · full speed" if boosted else f"EC controlled · {fan_pct}%")
         elif self.fan_mode == "quiet":
             win.fan_badge.set_label("Quiet")
-            win.fan_sub.set_label(f"Level {fan.get('quiet_level', 2)} · Low noise" if is_tp else "30% PWM")
+            win.fan_sub.set_label(f"Low noise · {fan_pct}%" if is_tp else "30% PWM")
         elif self.fan_mode == "max":
             win.fan_badge.set_label("Max")
             win.fan_sub.set_label("Full speed engaged")
         else:
-            lvl = pct_to_tp_level(self.fan_manual_pct, max_lvl)
-            win.fan_badge.set_label(f"Lvl {lvl}" if is_tp else f"{self.fan_manual_pct}%")
-            win.fan_sub.set_label(f"Manual · {tp_level_to_pct(lvl, max_lvl)}%" if is_tp else "Manual PWM")
+            win.fan_badge.set_label(stop_name)
+            win.fan_sub.set_label(f"Manual · {stop['percent']}%" if is_tp else "Manual PWM")
         win.fan_meter.set_fraction(max(0.0, min(1.0, fan_pct / 100.0)))
 
         # Banner (explicit error/notice or ThinkPad fan_control=N unlock prompt)
@@ -2929,20 +2949,17 @@ class ThinkFanApp(Adw.Application):
             win.banner_box.set_visible(False)
 
         # Fan Card
-        lvl = pct_to_tp_level(self.fan_manual_pct, max_lvl)
         rpm_tag = f"{int(rpm):,} RPM" if rpm is not None else "—"
         if self.fan_mode == "auto":
-            win.fan_pill.set_label(f"EC Auto · {rpm_tag}")
+            win.fan_pill.set_label(f"Auto · {rpm_tag}")
         elif self.fan_mode == "quiet":
-            win.fan_pill.set_label(f"Quiet · Lvl {fan.get('quiet_level', 2)}" if is_tp else "Quiet · 30%")
+            win.fan_pill.set_label(f"Quiet · {rpm_tag}")
         elif self.fan_mode == "max":
             win.fan_pill.set_label(f"Max · {rpm_tag}")
-        elif is_tp:
-            win.fan_pill.set_label(
-                "Manual · Lvl 0 (Off)" if lvl == 0 else f"Manual · Lvl {lvl} ({tp_level_to_pct(lvl, max_lvl)}%)"
-            )
+        elif stop.get("rpm"):
+            win.fan_pill.set_label(f"Manual · {stop_name} (~{stop['rpm']:,} RPM)")
         else:
-            win.fan_pill.set_label(f"Manual · {self.fan_manual_pct}%")
+            win.fan_pill.set_label(f"Manual · {stop_name}")
 
         if self.fan_mode == "manual":
             win.fan_pill.add_css_class("tf-card-pill-manual")
@@ -2954,10 +2971,10 @@ class ThinkFanApp(Adw.Application):
             win.fan_scale.add_css_class("tf-scale-preset")
 
         fan_subs = {
-            "quiet": f"Lvl {fan.get('quiet_level', 2)}" if is_tp else "30%",
-            "auto": "EC",
-            "max": "Full",
-            "manual": f"Lvl {lvl}" if is_tp else f"{self.fan_manual_pct}%",
+            "quiet": self._fan_preset_range("quiet", "30%"),
+            "auto": self._fan_preset_range("auto", "EC"),
+            "max": fan_stop_label(self._fan_stop(100)),
+            "manual": stop_name,
         }
         for mode, (btn, sub_lbl) in win.fan_buttons.items():
             sub_lbl.set_label(fan_subs[mode])
@@ -2966,25 +2983,16 @@ class ThinkFanApp(Adw.Application):
             if mode == self.fan_mode:
                 btn.add_css_class("tf-seg-active-manual" if mode == "manual" else "tf-seg-active")
 
-        slider_pct = (
-            ((lvl * 100.0) / max_lvl if is_tp else float(self.fan_manual_pct))
-            if self.fan_mode == "manual"
-            else (
-                float(fan["percent"])
-                if self.fan_mode == "auto" and isinstance(fan.get("percent"), (int, float))
-                else float(self._fan_preset_pct(self.fan_mode))
-            )
-        )
         if update_fan_slider and not self._fan_dragging:
             self._updating_ui = True
             try:
-                win.fan_adj.set_value(max(0.0, min(100.0, slider_pct)))
+                win.fan_adj.set_value(self._fan_slider_pct())
             finally:
                 self._updating_ui = False
 
         win.fan_warn_label.set_visible(
             self.fan_mode == "manual"
-            and (lvl == 0 if is_tp else self.fan_manual_pct < 15)
+            and stop["percent"] < (1 if is_tp else 15)
             and (temp_c or 0.0) >= FAN_OFF_WARN_TEMP_C
         )
 

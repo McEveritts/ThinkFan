@@ -11,9 +11,11 @@ Precision Linux desktop cockpit and top-bar controller for **ThinkPad fan speed*
 ## Features
 
 - **ThinkFan Desktop App (GTK4 / Libadwaita)** (`app/thinkfan.py`):
-  - Recessed telemetry cluster showing live **CPU Temp**, **Live Draw (W)**, **Fan Speed (RPM)**, and a 2-minute Cairo sparkline of **power, temperature and CPU clock speed** with an active **PL1** reference line. The clock is the average of the cores doing work (idle cores are left out), scaled to the CPU's rated maximum.
-  - **Fan Speed**: 3 presets (**Quiet**, **Auto**, **Max**) + **Manual** slider with `−` / `+` steppers and exact level ticks (`0–7` on ThinkPad `thinkpad_acpi`, `0–100%` on generic `hwmon`).
+  - Recessed telemetry cluster showing live **CPU Temp**, **Live Draw (W)**, **Fan Speed (RPM)**, and a 2-minute graph with one strip each for **power** (with the active **PL1** limit), **temperature**, **CPU clock** and **fan speed**. The clock is the average of the cores doing work (idle cores are left out), scaled to the CPU's rated maximum.
+  - **Fan Speed**: 3 presets (**Quiet**, **Auto**, **Max**) + **Manual** slider with `−` / `+` steppers (arrow keys and scrolling work too), scaled from off to the fan's full speed. On ThinkPads it stops at each speed the EC can hold, including `full-speed`, which runs well past level 7 (about 7,300 vs 5,270 RPM on an X1 Carbon Gen 8). In Quiet and Auto, the slider follows the live RPM. Speeds are measured for the X1 Carbon Gen 8 (`THINKPAD_FAN_RPM` in the helper); other ThinkPads use an estimated scale. Generic `hwmon` fans use `0–100%` PWM.
+  - **Quiet and Auto follow temperature** on ThinkPads (20 s average, `FAN_CURVES` in the helper). Quiet holds level 2, then moves to level 3 at 82°C and level 5 at 90°C. Auto leaves the fan to the EC, which stops at level 7 speed, and switches to full speed at 85°C until the CPU is below 78°C. `fan-power-sampler.service` runs both; if it stops, the EC watchdog returns the fan to the EC.
   - **CPU Power Limit**: 3 presets (**Saver**, **Balanced**, **Boost**) + **Manual** watt slider writing both Intel RAPL MSR (`intel-rapl:0`) and MMIO (`intel-rapl-mmio:0`) limits, plus automatic `/etc/throttled.conf` sync when `throttled.service` is active.
+  - **No bursting at 10 W and below**: PL2 equals PL1 there (5/5, 7/7, 10/10), in Saver and on the Manual slider. Above 10 W, PL2 leaves room for bursts.
   - **GNOME power mode, both ways**: each preset switches `power-profiles-daemon` (Saver → Power Saver, Balanced → Balanced, Boost → Performance), so the CPU energy preference (EPP) and firmware `platform_profile` follow it. `fan-power-follow.service` does the reverse: picking a power mode in GNOME (or GNOME's automatic low-battery Power Saver) applies the matching ThinkFan preset within ~2 s.
   - Integrated top-bar tray indicator (`StatusNotifierItem` + `DBusMenu`) displaying live `W · °C` right in Ubuntu's top bar with quick-switch right-click presets and left-click toggle.
 - **Native GNOME Shell Extension (46–50)** (`extension/fan-power-control@local`):
@@ -54,7 +56,7 @@ thinkfan-app --show
 ```bash
 /usr/local/libexec/fan-power-ctl status
 pkexec /usr/local/libexec/fan-power-ctl set-fan preset quiet|auto|max
-pkexec /usr/local/libexec/fan-power-ctl set-fan manual 57
+pkexec /usr/local/libexec/fan-power-ctl set-fan manual 72   # percent of full speed; snaps to the nearest speed
 pkexec /usr/local/libexec/fan-power-ctl set-power preset saver|balanced|boost
 pkexec /usr/local/libexec/fan-power-ctl set-power manual 20
 ```
