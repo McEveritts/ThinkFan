@@ -38,7 +38,9 @@ def _build_thinkpad_tree(
     pl1_uw: int = 28_000_000,
     nominal_uw: int = 15_000_000,
     fan_level: str = "auto",
+    model: str = "ThinkPad X1 Carbon Gen 8",
 ) -> None:
+    _write(root / "sys/class/dmi/id/product_version", f"{model}\n")
     _write(root / "proc/acpi/ibm/fan", f"status:\t\tenabled\nspeed:\t\t3200\nlevel:\t\t{fan_level}\n")
     _write(root / "sys/module/thinkpad_acpi/parameters/fan_control", f"{fan_control}\n")
     _write(root / "sys/devices/platform/thinkpad_acpi/dytc_lapmode", "0\n")
@@ -123,6 +125,8 @@ class FanPowerBackendTests(unittest.TestCase):
                 ctl.set_fan_preset("quiet")
                 ctl.set_fan_manual(0)  # allowed when cool (52 C)
                 ctl.set_fan_manual(57)
+                ctl.set_fan_manual(75)
+                ctl.set_fan_manual(100)
                 ctl.set_fan_preset("max")
                 ctl.set_fan_preset("auto")
 
@@ -134,7 +138,11 @@ class FanPowerBackendTests(unittest.TestCase):
                     ("fan", "watchdog 30\n"),
                     ("fan", "level 0\n"),
                     ("fan", "watchdog 30\n"),
-                    ("fan", "level 4\n"),
+                    ("fan", "level 3\n"),
+                    ("fan", "watchdog 30\n"),
+                    ("fan", "level 7\n"),
+                    ("fan", "watchdog 30\n"),
+                    ("fan", "level full-speed\n"),
                     ("fan", "watchdog 30\n"),
                     ("fan", "level full-speed\n"),
                     ("fan", "level auto\n"),
@@ -147,12 +155,114 @@ class FanPowerBackendTests(unittest.TestCase):
             with self.assertRaises(MOD.ControlError):
                 ctl.set_fan_manual(0)
 
+    def test_thinkpad_fan_scale_runs_to_full_speed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _build_thinkpad_tree(root)
+            ctl = MOD.HardwareController(root=root)
+
+            def fan_at(rpm: int, level: str) -> dict:
+                _write(root / "proc/acpi/ibm/fan", f"status:\t\tenabled\nspeed:\t\t{rpm}\nlevel:\t\t{level}\n")
+                return ctl.get_fan_info()
+
+            # Level 7 is 72% of what the fan can do; levels that share a speed are one stop.
+            fan = fan_at(5270, "7")
+            self.assertEqual(fan["percent"], 72)
+            self.assertEqual(fan["max_rpm"], 7300)
+            self.assertEqual(
+                [(s["level"], s["percent"], s["rpm"]) for s in fan["stops"]],
+                [("0", 0, 0), ("2", 41, 3020), ("3", 53, 3870), ("5", 64, 4640), ("7", 72, 5270), ("full-speed", 100, 7300)],
+            )
+            self.assertEqual(fan["presets"]["quiet"]["percent"], 41)
+            # Auto reports the live speed, not pwm1 (128/255 in this tree).
+            self.assertEqual(fan_at(3650, "auto")["percent"], 50)
+            self.assertEqual(fan_at(0, "auto")["percent"], 0)
+            self.assertEqual(fan_at(7352, "disengaged")["percent"], 100)
+
+            # A model with no measurements keeps every level, and claims no RPM figures.
+            _write(root / "sys/class/dmi/id/product_version", "ThinkPad T480\n")
+            fan = fan_at(3500, "auto")
+            self.assertEqual([s["percent"] for s in fan["stops"]], [0, 11, 21, 32, 43, 54, 64, 75, 100])
+            self.assertEqual({s["rpm"] for s in fan["stops"]}, {None})
+            self.assertIsNone(fan["max_rpm"])
+
+    def test_thermal_guard_leaves_manual_full_speed_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _build_thinkpad_tree(root, temp_mc=96000)
+            ctl = MOD.HardwareController(root=root)
+            for pct, level, expected in ((100, "disengaged", "manual"), (75, "7", "auto")):
+                ctl.set_fan_manual(pct)
+                for _ in range(3):
+                    _write(root / "proc/acpi/ibm/fan", f"status:\t\tenabled\nspeed:\t\t5200\nlevel:\t\t{level}\n")
+                    result = ctl.ping_watchdog()
+                self.assertEqual(result["state"]["fan_mode"], expected)
+
+    def test_quiet_and_auto_follow_temperature(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _build_thinkpad_tree(root)
+            ctl = MOD.HardwareController(root=root)
+            fan_file = root / "proc/acpi/ibm/fan"
+            commands: list[str] = []
+            orig_write = MOD.write_text
+
+            def fake_ec(path: Path, value: str) -> None:
+                """The real file takes commands and reports state, so keep them apart."""
+                if path != fan_file:
+                    return orig_write(path, value)
+                commands.append(value.strip())
+                if value.startswith("level "):
+                    level = value.split()[1].replace("full-speed", "disengaged")
+                    _write(fan_file, f"status:\t\tenabled\nspeed:\t\t3000\nlevel:\t\t{level}\n")
+
+            def settle(temp_c: float, ticks: int = MOD.FAN_CURVE_SAMPLES) -> str:
+                _write(root / "sys/class/hwmon/hwmon2/temp1_input", f"{int(temp_c * 1000)}\n")
+                for _ in range(ticks):
+                    ctl.follow_fan_curve()
+                return ctl.get_fan_info()["level"]
+
+            with mock.patch.object(MOD, "write_text", side_effect=fake_ec):
+                ctl.set_fan_preset("quiet")
+                self.assertEqual([settle(t) for t in (60, 79, 83, 77, 91, 85, 78, 70, -5)],
+                                 ["2", "2", "3", "3", "5", "5", "3", "2", "2"])
+
+                ctl.set_fan_preset("auto")
+                self.assertEqual(settle(84), "auto")
+                settle(70)
+                self.assertEqual(settle(98, ticks=1), "auto")  # one spike is not sustained heat
+                self.assertEqual(settle(90), "disengaged")
+
+                # Full speed in Auto is guarded by the EC watchdog, and stays "auto" to the user.
+                commands.clear()
+                status = ctl.ping_watchdog()
+                self.assertEqual(commands, ["watchdog 30"])
+                self.assertEqual(status["state"]["fan_mode"], "auto")
+                self.assertEqual(settle(80), "disengaged")
+                commands.clear()
+                self.assertEqual(settle(70), "auto")
+                self.assertEqual(commands, ["level auto", "watchdog 0"])
+                commands.clear()
+                ctl.ping_watchdog()
+                self.assertEqual(commands, [])
+
+                # Losing the sensor hands the fan back to the EC.
+                self.assertEqual(settle(90), "disengaged")
+                for f in (root / "sys/class/hwmon").rglob("temp*_input"):
+                    f.unlink()
+                ctl.follow_fan_curve()
+                self.assertEqual(ctl.get_fan_info()["level"], "auto")
+
+                # Fixed modes are left alone.
+                ctl.set_fan_manual(72)
+                self.assertEqual(settle(94), "7")
+
     def test_thermal_override_2_of_3_oscillating_and_missing_sensor(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _build_thinkpad_tree(root, fan_control="Y", temp_mc=94000, fan_level="3")  # Package 96 C
             ctl = MOD.HardwareController(root=root)
-            ctl.set_fan_manual(43)
+            ctl.set_fan_manual(55)
             # Keep mock proc/acpi/ibm/fan reflecting level 3 (not reverted to auto by EC).
             _write(root / "proc/acpi/ibm/fan", "status:\t\tenabled\nspeed:\t\t3200\nlevel:\t\t3\n")
 
@@ -322,6 +432,7 @@ class FanPowerBackendTests(unittest.TestCase):
 
             # ThinkFan's own preset and manual changes are not mistaken for GNOME changes.
             ctl.set_power_preset("balanced")
+            self.assertEqual(pl1.read_text().strip(), "21000000")
             self.assertIsNone(ctl.follow_platform_profile())
             ctl.set_power_manual(20)
             self.assertIsNone(ctl.follow_platform_profile())
@@ -337,6 +448,31 @@ class FanPowerBackendTests(unittest.TestCase):
             # The loop survives one tick and stops on its own.
             ctl.follow_power_profile_loop(interval_s=0.5, iterations=1)
 
+    def test_no_burst_at_10_w_and_below(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _build_thinkpad_tree(root)
+            conf = root / "etc/throttled.conf"
+            _write(conf, "[GENERAL]\nEnabled: True\n[AC]\nPL1_Tdp_W: 28\nPL2_Tdp_W: 51\n")
+            ctl = MOD.HardwareController(root=root)
+
+            def limits() -> set[tuple[int, int]]:
+                """(PL1, PL2) in watts, as written to every RAPL zone and to throttled."""
+                zones = [root / "sys/class/powercap" / z for z in ("intel-rapl:0", "intel-rapl-mmio:0")]
+                pairs = {
+                    tuple(int((z / f"constraint_{n}_power_limit_uw").read_text()) // 1_000_000 for n in (0, 1))
+                    for z in zones
+                }
+                lines = conf.read_text().splitlines()
+                return pairs | {tuple(int(line.split(":")[1]) for line in lines if "_Tdp_W" in line)}
+
+            for watts, burst in ((5, 5), (7, 7), (10, 10), (11, 18), (21, 34)):
+                ctl.set_power_manual(watts)
+                self.assertEqual(limits(), {(watts, burst)})
+            for preset, pair in (("saver", (10, 10)), ("balanced", (21, 30)), ("saver", (10, 10))):
+                ctl.set_power_preset(preset)
+                self.assertEqual(limits(), {pair})
+
     def test_concurrent_fan_and_power_writes_preserve_both_in_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -344,7 +480,7 @@ class FanPowerBackendTests(unittest.TestCase):
             ctl = MOD.HardwareController(root=root)
 
             def run_fan() -> None:
-                for pct in (29, 43, 57, 71):
+                for pct in (41, 53, 64, 72):
                     ctl.set_fan_manual(pct)
 
             def run_power() -> None:
@@ -359,7 +495,7 @@ class FanPowerBackendTests(unittest.TestCase):
 
             state = json.loads((root / MOD.STATE_REL_PATH).read_text(encoding="utf-8"))
             self.assertEqual(state["fan_mode"], "manual")
-            self.assertEqual(state["fan_manual_pct"], 71)
+            self.assertEqual(state["fan_manual_pct"], 72)
             self.assertEqual(state["power_mode"], "manual")
             self.assertEqual(state["power_manual_w"], 22)
 
@@ -390,7 +526,7 @@ class FanPowerBackendTests(unittest.TestCase):
             ctl.set_power_preset("saver")
             updated = conf_path.read_text(encoding="utf-8")
             self.assertEqual(stat.S_IMODE(os.stat(conf_path).st_mode), 0o640)
-            self.assertIn("Trip_Temp_C: 95\nPL1_Tdp_W: 10\nPL2_Tdp_W: 18\n", updated)
+            self.assertIn("Trip_Temp_C: 95\nPL1_Tdp_W: 10\nPL2_Tdp_W: 10\n", updated)
             self.assertEqual((root / MOD.THROTTLED_BACKUP_REL_PATH).read_text(encoding="utf-8"), conf_text)
 
             # Switch to battery -> edits [BATTERY], keeps [AC] untouched.
@@ -398,7 +534,7 @@ class FanPowerBackendTests(unittest.TestCase):
             ctl.set_power_manual(14)
             updated_bat = conf_path.read_text(encoding="utf-8")
             self.assertIn("[BATTERY] # unplug\nUpdate_Rate_s: 30\nPL1_Tdp_W: 14\nPL2_Tdp_W: 22\n", updated_bat)
-            self.assertIn("PL1_Tdp_W: 10\nPL2_Tdp_W: 18\n", updated_bat)
+            self.assertIn("PL1_Tdp_W: 10\nPL2_Tdp_W: 10\n", updated_bat)
 
     def test_live_power_monotonic_cache_no_raw_energy_and_sample_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
