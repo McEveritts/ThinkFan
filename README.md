@@ -1,6 +1,6 @@
 # ThinkFan
 
-Precision Linux desktop cockpit and top-bar controller for **ThinkPad fan speed**, **Intel RAPL CPU power limits**, and **live thermal/wattage telemetry** (with generic `hwmon` PWM fallback).
+Precision Linux desktop cockpit and top-bar controller for **ThinkPad fan speed**, **Intel RAPL CPU power limits**, and **live thermal/wattage/clock telemetry** (with generic `hwmon` PWM fallback).
 
 <p align="center">
   <img src="screenshots/thinkfan_balanced.png" alt="ThinkFan Balanced Mode" width="31%" />
@@ -11,7 +11,7 @@ Precision Linux desktop cockpit and top-bar controller for **ThinkPad fan speed*
 ## Features
 
 - **ThinkFan Desktop App (GTK4 / Libadwaita)** (`app/thinkfan.py`):
-  - Recessed telemetry cluster showing live **CPU Temp**, **Live Draw (W)**, **Fan Speed (RPM)**, and a 2-minute dual-channel Cairo sparkline with an active **PL1** reference line.
+  - Recessed telemetry cluster showing live **CPU Temp**, **Live Draw (W)**, **Fan Speed (RPM)**, and a 2-minute Cairo sparkline of **power, temperature and CPU clock speed** with an active **PL1** reference line. The clock is the average of the cores doing work (idle cores are left out), scaled to the CPU's rated maximum.
   - **Fan Speed**: 3 presets (**Quiet**, **Auto**, **Max**) + **Manual** slider with `−` / `+` steppers and exact level ticks (`0–7` on ThinkPad `thinkpad_acpi`, `0–100%` on generic `hwmon`).
   - **CPU Power Limit**: 3 presets (**Saver**, **Balanced**, **Boost**) + **Manual** watt slider writing both Intel RAPL MSR (`intel-rapl:0`) and MMIO (`intel-rapl-mmio:0`) limits, plus automatic `/etc/throttled.conf` sync when `throttled.service` is active.
   - **GNOME power mode, both ways**: each preset switches `power-profiles-daemon` (Saver → Power Saver, Balanced → Balanced, Boost → Performance), so the CPU energy preference (EPP) and firmware `platform_profile` follow it. `fan-power-follow.service` does the reverse: picking a power mode in GNOME (or GNOME's automatic low-battery Power Saver) applies the matching ThinkFan preset within ~2 s.

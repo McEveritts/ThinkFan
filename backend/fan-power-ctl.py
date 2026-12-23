@@ -953,6 +953,29 @@ class HardwareController:
             "presets": spec["presets"],
         }
 
+    def get_cpu_info(self) -> dict[str, Any]:
+        """Current clock (mean of the active cores) and the CPU's rated maximum, in MHz.
+
+        The kernel reports an idle core at its minimum frequency, so idle cores are left out;
+        averaging them in would show a fast CPU slowing down whenever its load is light.
+        """
+        active: list[int] = []
+        idle: list[int] = []
+        rated: list[int] = []
+        for policy in (self.root / "sys/devices/system/cpu/cpufreq").glob("policy*"):
+            max_khz = read_int(policy / "cpuinfo_max_freq")
+            if max_khz:
+                rated.append(max_khz)
+            cur_khz = read_int(policy / "scaling_cur_freq")
+            if cur_khz:
+                min_khz = read_int(policy / "cpuinfo_min_freq") or 0
+                (active if cur_khz > min_khz else idle).append(cur_khz)
+        clocks = active or idle
+        return {
+            "clock_mhz": round(sum(clocks) / len(clocks) / 1000) if clocks else None,
+            "max_clock_mhz": round(max(rated) / 1000) if rated else None,
+        }
+
     def get_status(self, message: str | None = None, warning: str | None = None) -> dict[str, Any]:
         fan = self.get_fan_info()
         state = load_json(self.state_path)
@@ -965,6 +988,7 @@ class HardwareController:
             "ok": True,
             "sampler_watchdog": self._sampler_watchdog_active(),
             "fan": fan,
+            "cpu": self.get_cpu_info(),
             "power": self.get_power_info(),
             "state": state,
         }
